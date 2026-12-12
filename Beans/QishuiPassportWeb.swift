@@ -89,6 +89,15 @@ final class QishuiPassportWeb {
 
     // MARK: - 初始化
 
+    private func evaluate(_ source: String, on webView: WKWebView) async throws -> Any? {
+        try await withCheckedThrowingContinuation { continuation in
+            webView.evaluateJavaScript(source) { value, error in
+                if let error { continuation.resume(throwing: error) }
+                else { continuation.resume(returning: value) }
+            }
+        }
+    }
+
     private static var cachedSDK: String?
     private let sdkURL = URL(string: "https://lf-headquarters-speed.yhgfb-cn-static.com/obj/rc-client-security/web/stable/1.0.0.41/bdms.js")!
 
@@ -128,6 +137,18 @@ final class QishuiPassportWeb {
             let state = (try? await webView.evaluateJavaScript("document.readyState")) as? String
             if state == "complete", let host = webView.url?.host, host.contains("qishui.com") { break }
             try await Task.sleep(nanoseconds: 250_000_000)
+        }
+        let sdk = try await loadSDK()
+        // WKUserScript 在某些非 HTML 文档上不生效，这里再用 evaluateJavaScript 直接注入兜底
+        let kind = (try? await webView.evaluateJavaScript("typeof window.bdms")) as? String ?? "undefined"
+        BeansLogger.shared.log("Passport 页面 bdms 初始状态：\(kind)", level: .debug)
+        if kind == "undefined" {
+            do {
+                _ = try await evaluate(sdk, on: webView)
+                BeansLogger.shared.log("Passport SDK 已通过 evaluateJavaScript 注入", level: .info)
+            } catch {
+                BeansLogger.shared.log("Passport SDK 注入失败：\(Self.jsMessage(error))", level: .warn)
+            }
         }
         do {
             _ = try await webView.callAsyncJavaScript(Self.bootstrap,

@@ -1,5 +1,11 @@
 # Beans Music 更新日志
 
+## 1.6.34
+
+### 修复
+
+- SDK 注入增加 `evaluateJavaScript` 兜底：WKUserScript 在非 HTML 文档上不生效时，直接执行 238KB SDK 源码，执行前打印 `typeof window.bdms` 便于确认。
+
 ## 1.6.33
 
 ### 修复
