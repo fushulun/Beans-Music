@@ -531,9 +531,16 @@ final class QishuiMusicAPI {
         if let finalURL = response.url?.absoluteString, let id = Self.playlistID(from: finalURL) {
             return id
         }
-        if let html = String(data: data, encoding: .utf8),
-           let id = Self.strictPlaylistID(from: html) {
-            return id
+        if let html = String(data: data, encoding: .utf8) {
+            if let id = Self.strictPlaylistID(from: html) { return id }
+            // 短链最终落到分享页：直接读 SSR 里的 playlistInfo.id
+            if let json = Self.routerJSON(from: html),
+               let loader = json["loaderData"] as? [String: Any],
+               let page = loader["playlist_page"] as? [String: Any],
+               let info = page["playlistInfo"] as? [String: Any],
+               let rawID = Self.int64Value(info["id"]), rawID > 0 {
+                return Int(rawID)
+            }
         }
         return nil
     }
