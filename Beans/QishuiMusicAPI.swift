@@ -386,7 +386,10 @@ final class QishuiMusicAPI {
             let cookies = await QishuiPassportWeb.shared.cookies()
             let header = Self.cookieHeader(from: cookies) ?? ""
             BeansLogger.shared.log("汽水轮询切换原生 HTTP 通道（cookie=\(header.isEmpty ? "无" : "有")）", level: .info)
-            return try await pollQishuiQR(token: token, cookies: header)
+            if let state = try? await pollQishuiQR(token: token, cookies: header) {
+                return state
+            }
+            return .waiting
         case .confirmed:
             let cookies = await QishuiPassportWeb.shared.cookies()
             guard !cookies.isEmpty else {
