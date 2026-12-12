@@ -31,6 +31,7 @@ final class QishuiMusicAPI {
 
     /// 扫码门槛：汽水 PC passport 拿到的 sessionid 才是汽水接口认的
     enum QRChannel: Equatable {
+        case passport
         case qishui
         case douyin
     }
@@ -206,6 +207,14 @@ final class QishuiMusicAPI {
     // MARK: - 抖音 passport 扫码登录
 
     func fetchQRCode() async throws -> QRLogin {
+        // 首选：WebKit + 官方 bdms.js，a_bogus / msToken 由 SDK 在页面内现场签
+        do {
+            let web = try await QishuiPassportWeb.shared.qrCode()
+            BeansLogger.shared.log("汽水二维码通道：Passport WebKit(bdms) 成功", level: .info)
+            return QRLogin(token: web.token, imageData: web.imageData, scanURL: "", channel: .passport)
+        } catch {
+            BeansLogger.shared.log("汽水 Passport WebKit 失败：\(error.localizedDescription)，回退纯 HTTP", level: .warn)
+        }
         // 先走汽水 PC passport（aid 386088），拿到的 sessionid 才能过 /luna/pc 的鉴权
         do {
             let qr = try await fetchQishuiQRCode()
@@ -348,8 +357,38 @@ final class QishuiMusicAPI {
 
     func pollQR(token: String, channel: QRChannel = .douyin, cookies: String = "") async throws -> QRState {
         switch channel {
+        case .passport: return await pollPassportQR(token: token)
         case .qishui: return try await pollQishuiQR(token: token, cookies: cookies)
         case .douyin: return try await pollDouyinQR(token: token)
+        }
+    }
+
+    /// WebKit + bdms 通道：状态来自页面内签名请求，确认后直接从 WebView 收割 Cookie
+    private func pollPassportQR(token: String) async -> QRState {
+        let status: QishuiPassportWeb.Status?
+        do {
+            status = try await QishuiPassportWeb.shared.poll(token: token)
+        } catch {
+            BeansLogger.shared.log("汽水 Passport 轮询异常：\(error.localizedDescription)", level: .warn)
+            status = nil
+        }
+        switch status {
+        case .waiting, .none:
+            return .waiting
+        case .scanned:
+            return .scanned
+        case .expired:
+            return .expired
+        case .confirmed:
+            let cookies = await QishuiPassportWeb.shared.cookies()
+            guard !cookies.isEmpty else {
+                return .error("已确认登录但没有取到汽水会话 Cookie")
+            }
+            QishuiMusicAuth.shared.importCookies(cookies)
+            await refreshProfile()
+            let nickname = QishuiMusicAuth.shared.nickname
+            BeansLogger.shared.log("汽水 Passport 登录完成：\(nickname.isEmpty ? "已取到会话" : nickname)", level: .info)
+            return .success(nickname.isEmpty ? "汽水音乐账号" : nickname)
         }
     }
 
@@ -527,140 +566,6 @@ final class QishuiMusicAPI {
         Self.clearPassportCookies()
         let nickname = profile?.nickname ?? QishuiMusicAuth.shared.nickname
         return nickname.isEmpty ? "汽水音乐用户" : nickname
-    }
-
-    // MARK: - 分享页导入（免签，不需要登录）
-
-    /// 支持短链：请求一次跟随跳转，从最终 URL / 页面里抽 playlist_id
-    func resolvePlaylistID(from text: String) async -> Int? {
-        if let id = Self.playlistID(from: text) { return id }
-        guard let urlString = Self.extractURLString(from: text),
-              let url = URL(string: urlString),
-              let scheme = url.scheme?.lowercased(),
-              scheme == "http" || scheme == "https" else { return nil }
-
-        var request = URLRequest(url: url)
-        request.timeoutInterval = 20
-        request.setValue(Self.mobileUA, forHTTPHeaderField: "User-Agent")
-        request.setValue("text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8", forHTTPHeaderField: "Accept")
-
-        guard let (data, response) = try? await session.data(for: request) else { return nil }
-        if let finalURL = response.url?.absoluteString, let id = Self.playlistID(from: finalURL) {
-            return id
-        }
-        if let html = String(data: data, encoding: .utf8) {
-            if let id = Self.strictPlaylistID(from: html) { return id }
-            // 短链最终落到分享页：直接读 SSR 里的 playlistInfo.id
-            if let json = Self.routerJSON(from: html),
-               let loader = json["loaderData"] as? [String: Any],
-               let page = loader["playlist_page"] as? [String: Any],
-               let info = page["playlistInfo"] as? [String: Any],
-               let rawID = Self.int64Value(info["id"]), rawID > 0 {
-                return Int(rawID)
-            }
-        }
-        return nil
-    }
-
-    /// 从「歌单｜我喜欢的音乐 https://qishui.douyin.com/s/xxx/ @汽水音乐」这类分享文案里抠出链接
-    static func extractURLString(from text: String) -> String? {
-        if let range = text.range(of: "https://", options: .caseInsensitive)
-            ?? text.range(of: "http://", options: .caseInsensitive) {
-            let rest = text[range.lowerBound...]
-            let urlPart = rest.prefix { !$0.isWhitespace }
-            let cleaned = urlPart.trimmingCharacters(in: CharacterSet(charactersIn: "，。；、）)】》>\"'"))
-            return cleaned.isEmpty ? nil : String(cleaned)
-        }
-        if let range = text.range(of: "qishui.douyin.com/s/") {
-            let rest = text[range.lowerBound...]
-            let urlPart = rest.prefix { !$0.isWhitespace }
-            let cleaned = urlPart.trimmingCharacters(in: CharacterSet(charactersIn: "，。；、）)】》>\"'"))
-            return cleaned.isEmpty ? nil : "https://" + cleaned
-        }
-        return nil
-    }
-
-    /// 只认明确字段，避免从 HTML 里误抓到曲目 id
-    private static func strictPlaylistID(from html: String) -> Int? {
-        for marker in ["playlist_id=", "\"playlist_id\":\"", "\"playlistId\":\"", "\"playlistId\":"] {
-            guard let range = html.range(of: marker) else { continue }
-            let rest = html[range.upperBound...]
-            let digits = rest.prefix { $0.isNumber }
-            if let value = Int(digits), value > 0 { return value }
-        }
-        return nil
-    }
-
-    /// 从分享链接/纯数字里取 playlist_id（纯字符串解析，不联网）
-    static func playlistID(from text: String) -> Int? {
-        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        if let value = Int(trimmed), value > 0 { return value }
-        if let range = trimmed.range(of: "playlist_id=") {
-            let rest = trimmed[range.upperBound...]
-            let digits = rest.prefix { $0.isNumber }
-            if let value = Int(digits), value > 0 { return value }
-        }
-        // 兜底：取最长的一段连续数字（分享短链重定向后就是带 id 的 URL）
-        var best = ""
-        var current = ""
-        for ch in trimmed {
-            if ch.isNumber {
-                current.append(ch)
-                if current.count > best.count { best = current }
-            } else {
-                current = ""
-            }
-        }
-        if best.count >= 10, let value = Int(best) { return value }
-        return nil
-    }
-
-    /// 分享页 SSR 出的歌单元信息（标题/封面/曲目数），无需登录与签名
-    func playlistMeta(playlistID: Int) async -> Playlist? {
-        guard let page = try? await sharePlaylistPage(playlistID: playlistID) else { return nil }
-        let info = page["playlistInfo"] as? [String: Any] ?? [:]
-        let rawID = Self.int64Value(info["id"]) ?? Int64(playlistID)
-        let title = Self.stringValue(info["title"]).trimmingCharacters(in: .whitespacesAndNewlines)
-        guard rawID > 0, !title.isEmpty else { return nil }
-        let cover = Self.coverURLString(info["url_cover"])
-        return Playlist(
-            id: Int(rawID),
-            name: title,
-            coverURL: cover.flatMap { URL(string: $0) },
-            trackCount: Self.intValue(info["count_tracks"]),
-            source: .qishui
-        )
-    }
-
-    /// 分享页里的曲目：私密歌单（如「我喜欢的音乐」）PC 详情接口拿不到时用它兜底
-    func sharePlaylistSongs(playlistID: Int) async -> [Song] {
-        guard let page = try? await sharePlaylistPage(playlistID: playlistID) else { return [] }
-        let medias = page["medias"] as? [[String: Any]] ?? []
-        var songs: [Song] = []
-        var seen = Set<Int>()
-        for media in medias {
-            guard let track = Self.trackDict(from: media), let song = Self.song(from: track) else { continue }
-            if seen.insert(song.id).inserted { songs.append(song) }
-        }
-        return songs
-    }
-
-    private func sharePlaylistPage(playlistID: Int) async throws -> [String: Any]? {
-        guard let url = URL(string: "https://music.douyin.com/qishui/share/playlist?playlist_id=" + String(playlistID)) else {
-            return nil
-        }
-        var request = URLRequest(url: url)
-        request.timeoutInterval = 20
-        request.setValue(Self.mobileUA, forHTTPHeaderField: "User-Agent")
-        request.setValue("text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8", forHTTPHeaderField: "Accept")
-
-        let (data, response) = try await session.data(for: request)
-        guard let http = response as? HTTPURLResponse, http.statusCode == 200 else { return nil }
-        guard let html = String(data: data, encoding: .utf8) else { return nil }
-        guard let json = Self.routerJSON(from: html) else { return nil }
-        guard let loader = json["loaderData"] as? [String: Any],
-              let page = loader["playlist_page"] as? [String: Any] else { return nil }
-        return page
     }
 
     // MARK: - 音乐库：我的歌单 / 歌单歌曲 / 播放地址

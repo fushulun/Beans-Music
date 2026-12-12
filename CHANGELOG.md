@@ -1,5 +1,18 @@
 # Beans Music 更新日志
 
+## 1.6.27
+
+### 新增与优化
+
+- 汽水登录改用 **WKWebView + 官方 bdms.js**：在 `api.qishui.com` 页面内由 SDK 现场生成 `a_bogus` / `msToken`，再调 `/passport/web/get_qrcode` 与 `/check_qrconnect`，确认后直接从 WebView 收割 Cookie（含 HttpOnly 的 sessionid）。
+- 扫码状态日志按变化输出：`汽水扫码状态：new / scanned / confirmed`，不再刷屏。
+- 登录成功后自动刷新资料并同步歌单，歌单/播放请求沿用 1.6.26 的签名通道。
+
+### 移除
+
+- 移除「导入分享歌单」（分享链接/短链解析、SSR 歌单导入）。
+- 移除「粘贴 VIP 解密凭证」手动解密入口；自动解密链路（签名 `track_v2` + `play_auth`）保留。
+
 ## 1.6.26
 
 ### 新增与优化

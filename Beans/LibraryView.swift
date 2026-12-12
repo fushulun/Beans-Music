@@ -88,9 +88,6 @@ struct LibraryView: View {
     @State private var qishuiPlaylists: [Playlist] = []
     @State private var qishuiLoading = false
     @State private var qishuiError: String?
-    @State private var qishuiImported: [Playlist] = []
-    @State private var showQishuiImport = false
-    @State private var qishuiImportLink = ""
     @State private var qishuiSavedAt = Date.distantPast
     @AppStorage("beans.uiStyle") private var uiStyleRaw = BeansUIStyle.liquid.rawValue
     private var libraryProviders: [LibraryProvider] { platformPrefs.enabledLibraryProviders }
@@ -609,44 +606,22 @@ struct LibraryView: View {
         }
     }
 
-    private var qishuiMergedPlaylists: [Playlist] {
-        var list = orderedQishuiPlaylists
-        for imported in qishuiImported where !list.contains(where: { $0.id == imported.id }) {
-            list.append(imported)
-        }
-        return list
-    }
-
     private var qishuiPlaylistsSection: some View {
-        let merged = qishuiMergedPlaylists
-        return VStack(alignment: .leading, spacing: 12) {
-            SectionHeader(title: "我的汽水歌单", trailing: merged.isEmpty ? nil : "\(merged.count) 个")
-            Button {
-                BeansHaptics.tap()
-                qishuiImportLink = ""
-                showQishuiImport = true
-            } label: {
-                Label("导入分享歌单", systemImage: "square.and.arrow.down")
-                    .font(BeansFont.appFont(13, .medium))
-                    .foregroundStyle(Color.beansAmber)
-                    .padding(.horizontal, 14)
-                    .padding(.vertical, 8)
-                    .background { BeansSurface(shape: Capsule()) }
-            }
-            .buttonStyle(GlassPressButtonStyle(scale: 0.96))
-            if !qishuiAuth.isLoggedIn, merged.isEmpty {
-                EmptyStateView(icon: "drop.fill", text: "登录汽水音乐后同步云端歌单；也可以直接粘贴分享链接导入")
-            } else if qishuiLoading, merged.isEmpty {
+        VStack(alignment: .leading, spacing: 12) {
+            SectionHeader(title: "我的汽水歌单", trailing: qishuiPlaylists.isEmpty ? nil : "\(qishuiPlaylists.count) 个")
+            if !qishuiAuth.isLoggedIn {
+                EmptyStateView(icon: "drop.fill", text: "登录汽水音乐后即可同步云端歌单")
+            } else if qishuiLoading {
                 LoadingStateView()
-            } else if let qishuiError, merged.isEmpty {
+            } else if let qishuiError {
                 ErrorStateView(message: qishuiError) {
                     Task { await loadQishuiPlaylists(force: true) }
                 }
-            } else if merged.isEmpty {
-                EmptyStateView(icon: "drop.fill", text: "暂未同步到汽水歌单，可导入分享链接或下拉刷新")
+            } else if qishuiPlaylists.isEmpty {
+                EmptyStateView(icon: "drop.fill", text: "暂未同步到汽水歌单，下拉刷新试试")
             } else {
                 VStack(spacing: 0) {
-                    ForEach(merged) { playlist in
+                    ForEach(orderedQishuiPlaylists) { playlist in
                         Button {
                             openRoute(LibraryRoute.playlist(playlist))
                         } label: {
@@ -681,31 +656,6 @@ struct LibraryView: View {
                 .clipShape(RoundedRectangle(cornerRadius: 22, style: .continuous))
                 .beansCardShadow(radius: 8, y: 3)
             }
-        }
-        .alert("导入汽水歌单", isPresented: $showQishuiImport) {
-            TextField("分享链接或 playlist_id", text: $qishuiImportLink)
-            Button("导入") { importQishuiPlaylist() }
-            Button("取消", role: .cancel) {}
-        } message: {
-            Text("汽水音乐 App 打开歌单 → 分享 → 复制链接，粘贴完整链接或短链（会自动解析 playlist_id）")
-        }
-    }
-
-    private func importQishuiPlaylist() {
-        let text = qishuiImportLink
-        Task {
-            guard let id = await QishuiMusicAPI.shared.resolvePlaylistID(from: text) else {
-                ToastCenter.shared.show("链接里没找到 playlist_id，请复制歌单分享链接（含 playlist_id）")
-                return
-            }
-            guard let meta = await QishuiMusicAPI.shared.playlistMeta(playlistID: id) else {
-                ToastCenter.shared.show("导入失败：歌单不存在或链接无效")
-                return
-            }
-            qishuiImported.removeAll { $0.id == meta.id }
-            qishuiImported.insert(meta, at: 0)
-            SyncedPlaylistCache.shared.savePlaylists(qishuiImported, source: .qishui, accountID: "imported")
-            ToastCenter.shared.show("已导入：\(meta.name)")
         }
     }
 
@@ -884,9 +834,6 @@ struct LibraryView: View {
 
     private func loadQishuiPlaylists(force: Bool = false) async {
         let cache = SyncedPlaylistCache.shared
-        if let imported = cache.cachedPlaylists(source: .qishui, accountID: "imported") {
-            qishuiImported = imported.playlists
-        }
         guard qishuiAuth.isLoggedIn else {
             qishuiPlaylists = []
             qishuiLoading = false
