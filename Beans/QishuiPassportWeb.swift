@@ -56,10 +56,10 @@ final class QishuiPassportWeb: ObservableObject {
         let payload = try await validate(response.body, cookie: response.cookieHeader)
         guard let token = Self.string(payload["token"]), !token.isEmpty,
               let rawScanURL = Self.string(payload["qrcode_index_url"]),
-              let scanURL = Self.scanLoginURL(rawScanURL, token: token) else {
+              let scanURL = Self.scanLoginURL(rawScanURL) else {
             throw QishuiError.message("汽水二维码缺少有效的登录地址")
         }
-        let expiresAt = Date().addingTimeInterval(Self.number(payload["expire_in"], fallback: 240))
+        let expiresAt = Self.qrExpiration(payload["expire_time"])
         let cookies = Self.cookieDictionary(response.cookieHeader)
             .merging(Self.cookieDictionary(Self.string(payload["cookie"]))) { _, new in new }
         flow = Flow(cookies: cookies, expiresAt: expiresAt)
@@ -79,84 +79,98 @@ final class QishuiPassportWeb: ObservableObject {
         flow.nextPollAt = Date().addingTimeInterval(flow.scanned ? 1.5 : 2.5)
         self.flow = flow
         let form = [
-            "aid": aid,
-            "next": "https://api.qishui.com",
+            "token": token,
             "need_logo": "false",
             "need_short_url": "false",
             "is_frontier": "true",
             "is_new_login": "1",
-            "passport_jssdk_version": "2.4.13",
-            "passport_jssdk_type": "normal",
-            "token": token,
+            "next": "https://api.qishui.com",
         ]
-        var response = try await send(path: "/passport/web/check_qrconnect/", form: form, cookie: flow.cookies)
-        flow.cookies.merge(Self.cookieDictionary(response.cookieHeader)) { _, new in new }
-        if let error = response.body["error"] as? [String: Any],
-           Self.integer(error["code"] ?? error["error_code"]) == 2046 {
-            flow.expiresAt = max(flow.expiresAt, Date().addingTimeInterval(600))
+        var response = try await send(path: "/passport/web/check_qrconnect/", form: form, cookie: Self.cookieHeader(flow.cookies))
+        var data = response.body["data"] as? [String: Any] ?? response.body
+        var code = Self.integer(data["error_code"] ?? response.body["error_code"] ?? response.body["status_code"])
+        if code == 2046 {
+            flow.cookies.merge(Self.cookieDictionary(response.cookieHeader)) { _, new in new }
+            flow.expiresAt = Date().addingTimeInterval(600)
             self.flow = flow
-            let decision = try await validate(response.body, cookie: response.cookieHeader)
-            var verification = try await verificationParameters(decision, cookie: response.cookieHeader)
+            var decision = response.body.merging(data) { _, new in new }
+            decision["data"] = nil
+            decision["verify_portrait_id"] = decision["verify_portrait_id"] ?? Self.portraitID()
+            let general = [
+                "device_id": Self.deviceID(), "install_id": Self.installID(),
+                "did": Self.deviceID(), "iid": Self.installID(),
+                "device_platform": "PC", "version_code": "3.5.2",
+            ]
+            if Self.string(decision["verify_from"]) == "verify_center" {
+                var payload = decision
+                payload["aid"] = aid
+                payload["is_login"] = nil
+                for (key, value) in general { payload[key] = value }
+                let expanded = try await send(
+                    path: "/passport/safe/pack_verify_ways_data/",
+                    query: ["aid": aid],
+                    form: try Self.verificationParameters(payload, protectingIdentity: false),
+                    cookie: Self.cookieHeader(flow.cookies)
+                )
+                decision.merge(expanded.body["data"] as? [String: Any] ?? expanded.body) { _, new in new }
+            }
+            let business = try Self.verificationParameters(decision["biz_params"])
             guard let transport else { throw QishuiPassportError.initialization }
             verificationWebView = transport.verificationView
             defer { verificationWebView = nil }
             do {
-                try await transport.verify(verification.parameters)
+                try await transport.verify(decision, generalParameters: general)
             } catch {
                 cancelLogin()
                 throw error
             }
-            // 安全组件可能补充或更新业务参数，旧 token/aid 不能被覆盖。
-            for (key, value) in form { verification.businessParams[key] = value }
+            var retryForm = form
+            retryForm.merge(business) { old, _ in old }
             response = try await send(path: "/passport/web/check_qrconnect/",
-                                      query: ["isResend": "1"],
-                                      form: verification.businessParams,
-                                      cookie: flow.cookies,
+                                      query: ["isResend": "true"],
+                                      form: retryForm,
+                                      cookie: Self.cookieHeader(flow.cookies),
                                       validatesBusiness: false)
-            flow.cookies.merge(Self.cookieDictionary(response.cookieHeader)) { _, new in new }
+            data = response.body["data"] as? [String: Any] ?? response.body
+            code = Self.integer(data["error_code"] ?? response.body["error_code"] ?? response.body["status_code"])
         }
-        self.flow = flow
-        guard let data = response.body["data"] as? [String: Any] else {
-            throw QishuiError.message(Self.message(in: response.body))
-        }
-        if let error = response.body["error"] as? [String: Any] {
-            let code = Self.integer(error["code"] ?? error["error_code"])
-            if code != 0 && code != 2046 {
-                throw Self.loginError(code: code, message: Self.string(error["message"]))
-            }
-        }
-        let code = Self.integer(data["error_code"])
-        let status = (Self.string(data["status"]) ?? "").lowercased()
+        flow.cookies.merge(Self.cookieDictionary(response.cookieHeader)) { _, new in new }
         flow.cookies.merge(Self.cookieDictionary(Self.string(data["session_cookie"]))) { _, new in new }
+        let status = (Self.string(data["status"] ?? data["qr_status"] ?? response.body["status"]) ?? "").lowercased()
+        flow.scanned = flow.scanned || ["1", "scanned", "scaned", "confirmed", "3", "success", "confirm"].contains(status)
         self.flow = flow
 
-        if ["expired", "4"].contains(status) || [2, 10001].contains(code) {
-            BeansLogger.shared.log("汽水二维码已过期", level: .info)
+        if ["expired", "cancelled", "canceled", "timeout", "-1"].contains(status) || [2, 10001].contains(code) {
             return .expired
         }
-        if code == 0 && (status == "confirmed" || Self.accountCookies(flow.cookies)["sessionid"] != nil) {
+        if code != 0 {
+            if code == 7 || code == 2156 || (code == 1049 && flow.scanned) {
+                flow.transientFailures += 1
+                if flow.transientFailures <= 3 {
+                    flow.nextPollAt = Date().addingTimeInterval(5)
+                    self.flow = flow
+                    return .waiting
+                }
+            }
+            throw Self.loginError(code: code, message: Self.string(data["description"] ?? data["status_msg"] ?? data["error_description"]))
+        }
+        flow.transientFailures = 0
+        flow.nextPollAt = .distantPast
+        self.flow = flow
+        switch status {
+        case "new", "unscanned", "":
+            return .waiting
+        case "1", "scanned", "scaned":
+            return .scanned
+        case "confirmed", "3", "success", "confirm":
+            // 确认可能早于 sessionid 下发，继续轮询同一二维码，不保存未验证账号。
+            let session = Self.accountCookies(flow.cookies)
+            guard session["sessionid"] != nil || session["sessionid_ss"] != nil else { return .scanned }
             BeansLogger.shared.log("汽水扫码已确认，账号会话已接收", level: .info)
             return .confirmed
+        default:
+            throw QishuiPassportError.invalidResponse
         }
-        if ["1", "3", "scanning", "scanned", "processing"].contains(status) {
-            flow.scanned = true
-            flow.transientFailures = 0
-            self.flow = flow
-            BeansLogger.shared.log("汽水二维码已扫码，等待手机确认", level: .info)
-            return .scanned
-        }
-        if [7, 1049, 2156].contains(code) {
-            flow.transientFailures += 1
-            self.flow = flow
-            if flow.transientFailures >= 12 {
-                throw Self.loginError(code: code, message: Self.string(data["error_description"]))
-            }
-            return .waiting
-        }
-        if code != 0 {
-            throw Self.loginError(code: code, message: Self.string(data["error_description"]))
-        }
-        throw QishuiPassportError.invalidResponse
     }
 
     func cookies() async -> [String: String] {
@@ -192,14 +206,29 @@ final class QishuiPassportWeb: ObservableObject {
         let cookie = cookie ?? cookieHeader ?? ""
         if transport == nil { transport = QishuiPassportSession() }
         guard let transport else { throw QishuiPassportError.initialization }
+        let traceID = String(UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased().prefix(8))
         var parameters = [
             "aid": aid,
-            "device_platform": "web",
-            "channel": "tt_scan_login",
+            "passport_jssdk_version": "2.4.13",
+            "passport_jssdk_type": "normal",
+            "is_from_ttaccountsdk": "1",
             "language": "zh",
-            "webcast_sdk_version": "1450",
-            "verifyFp": Self.verifyFP(),
-            "fp": Self.verifyFP(),
+            "account_sdk_source": "web",
+            "p_js_v": "2.4.13",
+            "p_js_t": "pro",
+            "p_zt": "3.3.5",
+            "p_ver": "1.0.29",
+            "p_bd": "1.0.0.41",
+            "is_from_iesaccountsaas": "1",
+            "request_host": "app%3A%2F%2Fresources",
+            "is_new_login": "1",
+            "device_platform": "PC",
+            "version_code": "3.5.2",
+            "device_id": Self.deviceID(),
+            "did": Self.deviceID(),
+            "install_id": Self.installID(),
+            "iid": Self.installID(),
+            "biz_trace_id": traceID,
         ]
         for (key, value) in query { parameters[key] = value }
         guard var components = URLComponents(string: "https://api.qishui.com" + path) else {
@@ -209,17 +238,21 @@ final class QishuiPassportWeb: ObservableObject {
         guard let url = components.url else { throw URLError(.badURL) }
         var request = URLRequest(url: url)
         request.timeoutInterval = 20
-        request.setValue("https://api.qishui.com", forHTTPHeaderField: "Referer")
-        request.setValue("no-cors", forHTTPHeaderField: "Sec-Fetch-Mode")
-        request.setValue("empty", forHTTPHeaderField: "Sec-Fetch-Dest")
-        request.setValue("same-origin", forHTTPHeaderField: "Sec-Fetch-Site")
+        request.setValue("app://resources/", forHTTPHeaderField: "Referer")
+        request.setValue("application/json, text/javascript", forHTTPHeaderField: "Accept")
+        request.setValue(Self.portraitID(), forHTTPHeaderField: "X-Tt-Passport-Verify-Portrait")
+        request.setValue(traceID, forHTTPHeaderField: "X-Tt-Passport-Trace-Id")
+        let trace = UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased()
+        request.setValue("00-\(trace)-\(trace.prefix(16))-01", forHTTPHeaderField: "X-Tt-Trace-Id")
         if form != nil { request.httpMethod = "POST" }
         if let form {
-            request.httpBody = Data(Self.percentEncodedQuery(form).utf8)
+            let body = Self.percentEncodedQuery(form).replacingOccurrences(of: "+", with: "%2B")
+            request.httpBody = Data(body.utf8)
             request.setValue("application/x-www-form-urlencoded", forHTTPHeaderField: "Content-Type")
+            request.setValue(Data(body.utf8).md5Hex().uppercased(), forHTTPHeaderField: "X-Ss-Stub")
         }
         if !cookie.isEmpty { request.setValue(cookie, forHTTPHeaderField: "Cookie") }
-        let response = try await transport.send(urlRequest: request)
+        let response = try await transport.send(request)
         return (response.body, response.cookieHeader)
     }
 
@@ -244,90 +277,102 @@ final class QishuiPassportWeb: ObservableObject {
         return data
     }
 
-    private struct Verification {
-        var parameters: [String: Any]
-        var businessParams: [String: String]
-    }
-
-    private func verificationParameters(_ decision: [String: Any], cookie: String) async throws -> Verification {
-        var parameters = decision
-        if Self.string(decision["verify_center_decision_conf"])?.lowercased() == "expand",
-           let ticket = Self.string(decision["ticket"]), !ticket.isEmpty {
-            let response = try await send(path: "/passport/safe/pack_verify_ways_data/",
-                                          query: ["ticket": ticket], cookie: cookie)
-            parameters.merge(try await validate(response.body, cookie: response.cookieHeader)) { _, new in new }
-        }
-        let conf = parameters["verify_center_decision_conf"] as? [String: Any]
-        let business = parameters["business_params"] as? [String: Any]
-        let verifyWay = business?["verify_way"] as? [String: Any]
-        let config = verifyWay?["config"] as? [String: Any]
-        let detail = config?["detail"] as? [String: Any]
-        let requestURL = conf?["url"] ?? parameters["url"] ?? config?["url"]
-        guard let url = QishuiPassportSession.verificationURL(requestURL) else {
-            throw QishuiPassportError.verificationUnavailable
-        }
-        parameters["url"] = url.absoluteString
-        var businessParams = Self.stringDictionary(parameters["business_request_params"])
-        let confParams = Self.stringDictionary(conf?["business_request_params"])
-        for (key, value) in confParams { businessParams[key] = value }
-        let type = (Self.string(business?["type"]) ?? Self.string(config?["type"]) ?? "others").lowercased()
-        if type == "order" && detail != nil {
-            parameters["business_request_params"] = businessParams
+    /// biz_params 可能是字典、JSON 字符串或 URL 表单字符串。保留复杂值，并阻止
+    /// 验证组件覆盖 token、账号会话和设备身份。
+    private static func verificationParameters(_ input: Any?, protectingIdentity: Bool = true) throws -> [String: String] {
+        guard let input else { return [:] }
+        let object: [String: Any]
+        if let values = input as? [String: Any] {
+            object = values
+        } else if let text = input as? String {
+            if text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { return [:] }
+            if let data = text.data(using: .utf8),
+               let values = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
+                object = values
+            } else {
+                guard text.contains("="), !text.trimmingCharacters(in: .whitespaces).hasPrefix("{"),
+                      let items = URLComponents(string: "https://api.qishui.com/?" + text)?.queryItems,
+                      !items.isEmpty else { throw QishuiPassportError.invalidResponse }
+                object = items.reduce(into: [:]) { $0[$1.name] = $1.value ?? "" }
+            }
         } else {
-            let params = detail?["params"] as? [String: Any] ?? [:]
-            parameters.merge(params) { _, new in new }
+            throw QishuiPassportError.invalidResponse
         }
-        return Verification(parameters: parameters, businessParams: businessParams)
+        let protected: Set<String> = [
+            "token", "aid", "cookie", "sessionid", "sessionid_ss", "next",
+            "device_id", "did", "install_id", "iid", "mstoken", "account_sdk_source_info",
+        ]
+        return try object.reduce(into: [:]) { result, entry in
+            if protectingIdentity && protected.contains(entry.key.lowercased()) { return }
+            if JSONSerialization.isValidJSONObject(entry.value) {
+                result[entry.key] = String(decoding: try JSONSerialization.data(withJSONObject: entry.value), as: UTF8.self)
+            } else {
+                result[entry.key] = string(entry.value) ?? ""
+            }
+        }
     }
 
     // MARK: - Identity and helpers
 
-    private static func persistedID(_ key: String) -> String {
-        if let saved = UserDefaults.standard.string(forKey: key), !saved.isEmpty { return saved }
-        let value = String(Int.random(in: 1_000_000_000_000...9_000_000_000_000))
-        UserDefaults.standard.set(value, forKey: key)
+    private static func persistedDigits(key: String, count: Int) -> String {
+        let defaults = UserDefaults.standard
+        if let saved = defaults.string(forKey: key), saved.count == count,
+           saved.allSatisfy(\.isNumber) { return saved }
+        let range: ClosedRange<UInt64> = count == 16
+            ? 1_000_000_000_000_000...9_999_999_999_999_999
+            : 100_000_000_000_000...999_999_999_999_999
+        let value = String(UInt64.random(in: range))
+        defaults.set(value, forKey: key)
         return value
     }
 
-    private static func installID() -> String { persistedID("beans.qishui.passport.iid") }
-    private static func verifyFP() -> String { "verify_" + persistedID("beans.qishui.passport.verifyFP") }
+    private static func deviceID() -> String { persistedDigits(key: "beans.qishui.passport.deviceID", count: 16) }
+    private static func installID() -> String { persistedDigits(key: "beans.qishui.passport.iid", count: 15) }
 
-    private func restoreIdentity() {
-        _ = Self.installID()
-        _ = Self.verifyFP()
+    private static func portraitID() -> String {
+        let key = "beans.qishui.passport.portraitID"
+        let defaults = UserDefaults.standard
+        if let saved = defaults.string(forKey: key), saved.hasSuffix(".login"),
+           UUID(uuidString: String(saved.dropLast(6))) != nil { return saved }
+        let value = UUID().uuidString.lowercased() + ".login"
+        defaults.set(value, forKey: key)
+        return value
     }
 
-    private static func scanLoginURL(_ text: String, token: String) -> URL? {
-        guard var components = URLComponents(string: text),
-              let scheme = components.scheme?.lowercased(), ["http", "https"].contains(scheme) else { return nil }
-        if scheme == "http" { components.scheme = "https" }
-        components.queryItems = [
-            URLQueryItem(name: "is_from_ttaccountsdk", value: "1"),
-            URLQueryItem(name: "next", value: "https://api.qishui.com"),
-            URLQueryItem(name: "aid", value: "386088"),
-            URLQueryItem(name: "account_sdk_source", value: "sso"),
-            URLQueryItem(name: "account_sdk_version", value: "390150"),
-            URLQueryItem(name: "language", value: "zh"),
-            URLQueryItem(name: "passport_jssdk_version", value: "2.4.13"),
-            URLQueryItem(name: "passport_jssdk_type", value: "normal"),
-            URLQueryItem(name: "service", value: "https://api.qishui.com"),
-            URLQueryItem(name: "source", value: "computer"),
-            URLQueryItem(name: "theme", value: "light"),
+    private func restoreIdentity() {
+        _ = Self.deviceID()
+        _ = Self.installID()
+        _ = Self.portraitID()
+    }
+
+    private static func qrExpiration(_ value: Any?, now: Date = Date()) -> Date {
+        let expiry = number(value, fallback: 0)
+        if expiry > 1_000_000_000 { return Date(timeIntervalSince1970: expiry) }
+        return now.addingTimeInterval(expiry > 0 ? min(expiry, 600) : 180)
+    }
+
+    private static func scanLoginURL(_ text: String) -> URL? {
+        guard let source = URLComponents(string: text), source.scheme == "https",
+              source.host == "bff-pc.qishui.com",
+              let token = source.queryItems?.first(where: { $0.name == "token" })?.value,
+              !token.isEmpty else { return nil }
+        var destination = URLComponents()
+        destination.scheme = "https"
+        destination.host = "bff-pc.qishui.com"
+        destination.path = "/light/invoke/scan_login"
+        destination.queryItems = [
             URLQueryItem(name: "token", value: token),
-            URLQueryItem(name: "hide_header", value: "1"),
-            URLQueryItem(name: "hide_source", value: "1"),
-            URLQueryItem(name: "hide_bottom_tab", value: "1"),
-            URLQueryItem(name: "is_qrcode", value: "1"),
+            URLQueryItem(name: "os", value: "Windows"),
             URLQueryItem(name: "computer_name", value: "Beans Music"),
-            URLQueryItem(name: "page_type", value: "2"),
         ]
-        return components.url
+        destination.percentEncodedQuery = destination.percentEncodedQuery?.replacingOccurrences(of: "+", with: "%2B")
+        return destination.url
     }
 
     private static func percentEncodedQuery(_ fields: [String: String]) -> String {
         var components = URLComponents()
         components.queryItems = fields.keys.sorted().map { URLQueryItem(name: $0, value: fields[$0]) }
-        return (components.percentEncodedQuery ?? "").replacingOccurrences(of: "+", with: "%20")
+        return components.percentEncodedQuery ?? ""
     }
 
     private static func stringDictionary(_ value: Any?) -> [String: String] {
@@ -339,6 +384,10 @@ final class QishuiPassportWeb: ObservableObject {
             default: break
             }
         }
+    }
+
+    private static func cookieHeader(_ cookies: [String: String]) -> String {
+        cookies.sorted { $0.key < $1.key }.map { "\($0.key)=\($0.value)" }.joined(separator: "; ")
     }
 
     private static func cookieDictionary(_ text: String?) -> [String: String] {
