@@ -68,7 +68,7 @@ struct QishuiLoginSheet: View {
     }
 }
 
-// MARK: - 网页登录（应用内打开抖音网页版，登录后读取 passport Cookie）
+// MARK: - 网页登录（应用内打开汽水 PC 登录页 bff-pc.qishui.com，登录后读取 Cookie）
 
 struct QishuiWebLoginPanel: View {
     @EnvironmentObject private var theme: ThemeStore
@@ -80,7 +80,7 @@ struct QishuiWebLoginPanel: View {
     var body: some View {
         let _ = theme.accent
         VStack(spacing: 10) {
-            Text("在下方抖音网页里登录（扫码或手机号都行），登录完成后手动点「同步登录状态」。若音乐库提示风控拦截，请改用「扫码登录」走汽水通道。")
+            Text("在下方汽水登录页完成登录（抖音扫码或手机号都行），然后点「同步登录状态」。这条路拿到的是汽水自己的会话，歌单同步最稳。")
                 .font(BeansFont.appFont(12))
                 .foregroundStyle(Color.beansComment)
                 .multilineTextAlignment(.center)
@@ -158,7 +158,7 @@ struct QishuiWebLoginPanel: View {
             var dict: [String: String] = [:]
             for cookie in cookies {
                 let domain = cookie.domain.lowercased()
-                guard domain.contains("douyin.com") || domain.contains("qishui.com") else { continue }
+                guard domain.contains("qishui.com") || domain.contains("douyin.com") else { continue }
                 guard !cookie.name.isEmpty, !cookie.value.isEmpty else { continue }
                 dict[cookie.name] = cookie.value
             }
@@ -342,7 +342,7 @@ struct QishuiCookieImportPanel: View {
     var body: some View {
         let _ = theme.accent
         VStack(spacing: 12) {
-            Text("电脑浏览器打开 https://www.douyin.com/ 登录后，按 F12 → Network → 刷新页面 → 点任意请求，复制 Request Headers 里的整段 Cookie 粘贴到下方")
+            Text("电脑浏览器打开 https://bff-pc.qishui.com/ucenter_web/app/sdk-next 登录后，按 F12 → Network → 刷新页面 → 点任意请求，复制 Request Headers 里的整段 Cookie 粘贴到下方")
                 .font(BeansFont.appFont(12))
                 .foregroundStyle(Color.beansComment)
                 .multilineTextAlignment(.center)
@@ -414,8 +414,8 @@ struct QishuiWebView: UIViewRepresentable {
         let webView = WKWebView(frame: .zero, configuration: config)
         webView.navigationDelegate = context.coordinator
         webView.allowsBackForwardNavigationGestures = true
-        webView.customUserAgent = "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1"
-        if let url = URL(string: "https://www.douyin.com/") {
+        webView.customUserAgent = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
+        if let url = URL(string: "https://bff-pc.qishui.com/ucenter_web/app/sdk-next") {
             webView.load(URLRequest(url: url))
         }
         return webView
