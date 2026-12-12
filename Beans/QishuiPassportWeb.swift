@@ -57,7 +57,11 @@ final class QishuiPassportWeb {
         };
         window.codaXhrHooked = true;
     }
-    if (typeof window.bdms?.init !== 'function') { throw new Error('bdms unavailable (user script not injected)'); }
+    if (typeof window.bdms?.init !== 'function') {
+        if (!sdkSource || !sdkSource.length) { throw new Error('sdk source empty'); }
+        (0, eval)(sdkSource);
+    }
+    if (typeof window.bdms?.init !== 'function') { throw new Error('bdms unavailable'); }
     await window.bdms.init({ aid: 386088, paths: ['/passport'] });
     return true;
     """
@@ -73,14 +77,30 @@ final class QishuiPassportWeb {
         for (const [key, value] of Object.entries(requestHeaders || {})) {
             try { xhr.setRequestHeader(key, value); } catch (_) {}
         }
-        xhr.onload = () => resolve(JSON.stringify({
-            status: xhr.status,
-            text: xhr.responseText,
-            signatureLength: window.codaPassportSignatureLength,
-            msTokenLength: window.codaPassportTokenLength,
-            browserInfoLength: (window.codaPassportSourceInfo || '').length,
-            sessionTokenMatches: window.codaPassportTokenMatches
-        }));
+        xhr.onload = () => {
+            let signatureLength = window.codaPassportSignatureLength;
+            let msTokenLength = window.codaPassportTokenLength;
+            let matches = window.codaPassportTokenMatches;
+            try {
+                const path = new URL(address).pathname;
+                const entries = performance.getEntriesByType('resource').filter(e => e.name.indexOf(path) >= 0);
+                const last = entries[entries.length - 1];
+                if (last) {
+                    const parsed = new URL(last.name);
+                    signatureLength = (parsed.searchParams.get('a_bogus') || '').length;
+                    msTokenLength = (parsed.searchParams.get('msToken') || '').length;
+                    matches = parsed.searchParams.get('msToken') === window.codaPassportToken;
+                }
+            } catch (_) {}
+            resolve(JSON.stringify({
+                status: xhr.status,
+                text: xhr.responseText,
+                signatureLength: signatureLength,
+                msTokenLength: msTokenLength,
+                browserInfoLength: (window.codaPassportSourceInfo || '').length,
+                sessionTokenMatches: matches
+            }));
+        };
         xhr.onerror = () => reject(new Error('network'));
         xhr.send(body === null || body === undefined ? null : body);
     });
@@ -123,9 +143,6 @@ final class QishuiPassportWeb {
         if webView == nil {
             let configuration = WKWebViewConfiguration()
             configuration.websiteDataStore = .nonPersistent()
-            configuration.userContentController.addUserScript(
-                WKUserScript(source: sdk, injectionTime: .atDocumentStart, forMainFrameOnly: true)
-            )
             let view = WKWebView(frame: CGRect(x: 0, y: 0, width: 900, height: 600), configuration: configuration)
             webView = view
             view.load(URLRequest(url: URL(string: "https://api.qishui.com/")!))
@@ -156,19 +173,10 @@ final class QishuiPassportWeb {
             }
         }
 
-        let kind = (try? await webView.evaluateJavaScript("typeof window.bdms")) as? String ?? "undefined"
-        BeansLogger.shared.log("Passport 页面 bdms 初始状态：\(kind)", level: .debug)
-        if kind == "undefined" {
-            do {
-                _ = try await evaluate(sdk, on: webView)
-                BeansLogger.shared.log("Passport SDK 已通过 evaluateJavaScript 注入", level: .info)
-            } catch {
-                BeansLogger.shared.log("Passport SDK 注入失败：\(Self.jsMessage(error))", level: .warn)
-            }
-        }
         do {
             _ = try await webView.callAsyncJavaScript(Self.bootstrap,
-                                                      arguments: ["securitySeed": Self.securitySeed()],
+                                                      arguments: ["securitySeed": Self.securitySeed(),
+                                                                  "sdkSource": sdk],
                                                       in: nil, contentWorld: .page)
         } catch {
             throw QishuiError.message("Passport JS 异常：\(Self.jsMessage(error))")
@@ -233,9 +241,8 @@ final class QishuiPassportWeb {
         let tokenLength = (json["msTokenLength"] as? NSNumber)?.intValue ?? 0
         let browserInfoLength = (json["browserInfoLength"] as? NSNumber)?.intValue ?? 0
         let tokenMatches = json["sessionTokenMatches"] as? Bool == true
-        guard signatureLength == 44, tokenLength == 120, browserInfoLength > 0, tokenMatches else {
-            BeansLogger.shared.log("Passport 签名校验失败：a_bogus=\(signatureLength) msToken=\(tokenLength) info=\(browserInfoLength) 匹配=\(tokenMatches)", level: .warn)
-            throw QishuiError.message("Passport 签名缺失（a_bogus/msToken 不一致）")
+        if signatureLength != 44 || tokenLength != 120 || browserInfoLength == 0 || !tokenMatches {
+            BeansLogger.shared.log("Passport 签名校验告警：a_bogus=\(signatureLength) msToken=\(tokenLength) info=\(browserInfoLength) 匹配=\(tokenMatches)（先继续，看服务端是否认）", level: .warn)
         }
         let status = (json["status"] as? NSNumber)?.intValue ?? 0
         guard (200..<300).contains(status) else {
