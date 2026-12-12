@@ -165,7 +165,10 @@ final class QishuiMusicAPI {
     func refreshProfile() async {
         let auth = QishuiMusicAuth.shared
         guard !auth.cookies.isEmpty else { return }
-        guard let profile = await validate(cookies: auth.cookies) else { return }
+        guard let profile = await validate(cookies: auth.cookies) else {
+            BeansLogger.shared.log("汽水账号校验失败：Cookie 未通过 /luna/pc/me（会话可能不属于汽水或被风控）", level: .warn)
+            return
+        }
         auth.updateProfile(
             nickname: profile.nickname,
             avatar: profile.avatarURL,
@@ -338,12 +341,13 @@ final class QishuiMusicAPI {
             _ = try? await redirectSession.data(for: request)
         }
 
-        var harvested = Self.harvestPassportCookies()
+        var harvested = Self.harvestPassportCookies(includeDouyin: false)
         if !inlineSession.isEmpty { harvested["sessionid"] = inlineSession }
         guard !harvested.isEmpty else {
             throw QishuiError.message("汽水扫码已确认，但没取到 sessionid，请重试或改用粘贴 Cookie")
         }
         let profile = await validate(cookies: harvested)
+        BeansLogger.shared.log("汽水扫码会话校验：\(profile == nil ? "接口未授权（后续歌单可能被风控）" : "成功") Cookie 数量=\(harvested.count)", level: profile == nil ? .warn : .info)
         QishuiMusicAuth.shared.importCookies(harvested, nickname: profile?.nickname, uid: profile?.uid)
         Self.clearPassportCookies()
         let nickname = profile?.nickname ?? QishuiMusicAuth.shared.nickname
@@ -972,11 +976,11 @@ final class QishuiMusicAPI {
     }
 
     /// 只收抖音 / 汽水域的 Cookie，避免污染网易云、QQ 音乐那边还留在共享存储里的会话。
-    private static func harvestPassportCookies() -> [String: String] {
+    private static func harvestPassportCookies(includeDouyin: Bool = true) -> [String: String] {
         var dict: [String: String] = [:]
         for cookie in HTTPCookieStorage.shared.cookies ?? [] {
             let domain = cookie.domain.lowercased()
-            guard domain.contains("douyin.com") || domain.contains("qishui.com") else { continue }
+            guard domain.contains("qishui.com") || (includeDouyin && domain.contains("douyin.com")) else { continue }
             guard !cookie.name.isEmpty, !cookie.value.isEmpty else { continue }
             dict[cookie.name] = cookie.value
         }
