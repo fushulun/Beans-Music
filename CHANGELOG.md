@@ -1,5 +1,12 @@
 # Beans Music 更新日志
 
+## 1.6.30
+
+### 变更
+
+- 汽水登录完全照搬 Coda `QishuiPassportSession` 的做法：页面内固定 120 位 msToken、XHR 钩子记录 `a_bogus` / `msToken` 长度、Swift 侧强校验（`a_bogus==44`、`msToken==120`、sourceInfo 非空、token 匹配）后才发请求。
+- 取码/轮询统一走页面内 XHR（与官方 SDK 同一请求通道），不再用 fetch 自拼。
+
 ## 1.6.29
 
 ### 修复与调整

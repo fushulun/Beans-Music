@@ -1,10 +1,13 @@
 import Foundation
+import Security
 import WebKit
 
-/// 汽水官方 passport 登录：WKWebView 打开 api.qishui.com，注入官方 bdms.js，
-/// 由 SDK 给 `/passport/web/*` 的请求补 `a_bogus`(44) + `msToken`(120)，再收割 Cookie。
-///
-/// 纯 HTTP 拼参数拿不到这套签名，扫码会永远停在 `new`；这就是必须走 WebKit 的原因。
+/// 汽水官方 passport 登录（照搬 Coda `QishuiPassportSession` 的做法）：
+/// - 非持久化 WKWebView 打开 `https://api.qishui.com/`
+/// - 页面内加载官方 `bdms.js 1.0.0.41`，`init({aid: 386088, paths: ['/passport']})`
+/// - 固定一个 120 位 msToken（`window.codaPassportToken`），每次请求都 `set('msToken', …)`
+/// - XHR 钩子记录 `a_bogus` / `msToken` 长度与会话一致性
+/// - Swift 侧校验：`a_bogus==44`、`msToken==120`、sourceInfo 非空、token 匹配，缺一即失败
 @MainActor
 final class QishuiPassportWeb {
     static let shared = QishuiPassportWeb()
@@ -27,85 +30,163 @@ final class QishuiPassportWeb {
 
     private init() {}
 
-    // MARK: - 页面与 SDK
+    // MARK: - 页面脚本
 
-    private static let injectScript = """
-    if (window.__qishuiBdmsReady) { return true; }
-    const src = 'https://lf-headquarters-speed.yhgfb-cn-static.com/obj/rc-client-security/web/stable/1.0.0.41/bdms.js';
-    await new Promise((resolve, reject) => {
-        const script = document.createElement('script');
-        script.src = src;
-        script.onload = () => resolve(true);
-        script.onerror = () => reject(new Error('bdms load failed'));
-        document.head.appendChild(script);
-    });
+    private static let bootstrap = """
+    window.codaPassportToken = securitySeed;
+    window.codaPassportSignatureLength = 0;
+    window.codaPassportTokenLength = 0;
+    window.codaPassportTokenMatches = false;
+    if (!window.codaPassportSourceInfo) {
+        const context = { browser: { ua: navigator.userAgent, platform: navigator.platform, lang: navigator.language }, t: Date.now() };
+        const bytes = new TextEncoder().encode(JSON.stringify(context));
+        window.codaPassportSourceInfo = Array.from(bytes, b => (b ^ 5).toString(16)).join('');
+    }
+    if (!window.codaXhrHooked) {
+        const nativeOpen = XMLHttpRequest.prototype.open;
+        XMLHttpRequest.prototype.open = function(method, address) {
+            try {
+                const parsed = new URL(address, location.href);
+                if (parsed.origin === location.origin && (parsed.pathname.startsWith('/passport/web/') || parsed.pathname.startsWith('/passport/safe/'))) {
+                    window.codaPassportSignatureLength = (parsed.searchParams.get('a_bogus') || '').length;
+                    window.codaPassportTokenLength = (parsed.searchParams.get('msToken') || '').length;
+                    window.codaPassportTokenMatches = parsed.searchParams.get('msToken') === window.codaPassportToken;
+                }
+            } catch (_) {}
+            return nativeOpen.apply(this, arguments);
+        };
+        window.codaXhrHooked = true;
+    }
+    if (typeof window.bdms?.init !== 'function') {
+        await new Promise((resolve, reject) => {
+            const script = document.createElement('script');
+            script.charset = 'utf-8';
+            script.src = 'https://lf-headquarters-speed.yhgfb-cn-static.com/obj/rc-client-security/web/stable/1.0.0.41/bdms.js';
+            script.onload = resolve;
+            script.onerror = () => reject(new Error('sdk unavailable'));
+            document.head.appendChild(script);
+        });
+    }
     if (typeof window.bdms?.init !== 'function') { throw new Error('bdms unavailable'); }
     await window.bdms.init({ aid: 386088, paths: ['/passport'] });
-    if (!window.__qishuiMsToken) {
-        const bytes = new Uint8Array(90);
-        crypto.getRandomValues(bytes);
-        window.__qishuiMsToken = btoa(String.fromCharCode(...bytes))
-            .replace(/\\+/g, '-').replace(/\\//g, '_').replace(/=+$/, '');
-    }
-    window.__qishuiBdmsReady = true;
     return true;
     """
 
-    private static let qrScript = """
-    const url = new URL('/passport/web/get_qrcode/', location.origin);
-    for (const [key, value] of Object.entries(params)) {
-        url.searchParams.set(key, value);
-    }
-    url.searchParams.set('msToken', window.__qishuiMsToken);
-    const response = await fetch(url.toString(), { credentials: 'include', cache: 'no-store' });
-    return await response.text();
+    private static let sendScript = """
+    const destination = new URL(address);
+    if (destination.origin !== location.origin) { throw new Error('origin'); }
+    if (!(destination.pathname.startsWith('/passport/web/') || destination.pathname.startsWith('/passport/safe/'))) { throw new Error('destination'); }
+    destination.searchParams.set('msToken', window.codaPassportToken);
+    const text = await new Promise((resolve, reject) => {
+        const xhr = new XMLHttpRequest();
+        xhr.open(method, destination.toString(), true);
+        for (const [key, value] of Object.entries(requestHeaders || {})) {
+            try { xhr.setRequestHeader(key, value); } catch (_) {}
+        }
+        xhr.onload = () => resolve(JSON.stringify({
+            status: xhr.status,
+            text: xhr.responseText,
+            signatureLength: window.codaPassportSignatureLength,
+            msTokenLength: window.codaPassportTokenLength,
+            browserInfoLength: (window.codaPassportSourceInfo || '').length,
+            sessionTokenMatches: window.codaPassportTokenMatches
+        }));
+        xhr.onerror = () => reject(new Error('network'));
+        xhr.send(body === null || body === undefined ? null : body);
+    });
+    return text;
     """
 
-    private static let pollScript = """
-    const url = new URL('/passport/web/check_qrconnect/', location.origin);
-    for (const [key, value] of Object.entries(query)) {
-        url.searchParams.set(key, value);
-    }
-    url.searchParams.set('msToken', window.__qishuiMsToken);
-    const response = await fetch(url.toString(), {
-        method: 'POST',
-        credentials: 'include',
-        cache: 'no-store',
-        headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-        body: new URLSearchParams(body).toString()
-    });
-    return await response.text();
-    """
+    // MARK: - 初始化
 
     private func prepare() async throws {
         if prepared, webView != nil { return }
         if webView == nil {
             let configuration = WKWebViewConfiguration()
             configuration.websiteDataStore = .nonPersistent()
-            let view = WKWebView(frame: .zero, configuration: configuration)
+            let view = WKWebView(frame: CGRect(x: 0, y: 0, width: 900, height: 600), configuration: configuration)
             webView = view
             view.load(URLRequest(url: URL(string: "https://api.qishui.com/")!))
         }
         guard let webView else { throw QishuiError.message("Passport 页面创建失败") }
 
-        for _ in 0..<60 {
-            let state = (try? await callJS("return document.readyState;")) as? String
+        for _ in 0..<80 {
+            let state = (try? await webView.evaluateJavaScript("document.readyState")) as? String
             if state == "complete", let host = webView.url?.host, host.contains("qishui.com") { break }
             try await Task.sleep(nanoseconds: 250_000_000)
         }
-        _ = try await callJS(Self.injectScript)
+        _ = try await webView.callAsyncJavaScript(Self.bootstrap,
+                                                  arguments: ["securitySeed": Self.securitySeed()],
+                                                  in: nil, contentWorld: .page)
         prepared = true
     }
 
-    private func callJS(_ body: String, arguments: [String: Any] = [:]) async throws -> Any? {
+    /// 88 字节随机 → base64（+ / 换成 - _），长度 120
+    private static func securitySeed() -> String {
+        var bytes = [UInt8](repeating: 0, count: 88)
+        if SecRandomCopyBytes(kSecRandomDefault, bytes.count, &bytes) != errSecSuccess {
+            for index in bytes.indices { bytes[index] = UInt8.random(in: 0...255) }
+        }
+        return Data(bytes).base64EncodedString()
+            .replacingOccurrences(of: "+", with: "-")
+            .replacingOccurrences(of: "/", with: "_")
+    }
+
+    // MARK: - 页面内请求
+
+    private struct PageResponse {
+        let status: Int
+        let text: String
+    }
+
+    private func send(path: String, query: [String: String], method: String = "GET", body: String? = nil) async throws -> PageResponse {
+        try await prepare()
         guard let webView else { throw QishuiError.message("Passport 页面未就绪") }
-        return try await webView.callAsyncJavaScript(body, arguments: arguments, in: nil, contentWorld: .page)
+
+        var components = URLComponents(string: "https://api.qishui.com" + path)!
+        components.queryItems = query.map { URLQueryItem(name: $0.key, value: $0.value) }
+        guard let url = components.url else { throw QishuiError.message("Passport 地址构造失败") }
+
+        var headers: [String: String] = [:]
+        if method == "POST" {
+            headers["Content-Type"] = "application/x-www-form-urlencoded"
+        }
+        let cookies = await allCookies()
+        if let csrf = cookies.first(where: { $0.name == "passport_csrf_token" })?.value
+            ?? cookies.first(where: { $0.name == "passport_csrf_token_default" })?.value {
+            headers["X-Tt-Passport-Csrf-Token"] = csrf
+        }
+
+        let value = try await webView.callAsyncJavaScript(Self.sendScript, arguments: [
+            "address": url.absoluteString,
+            "method": method,
+            "requestHeaders": headers,
+            "body": body.map { $0 as Any } ?? NSNull(),
+        ], in: nil, contentWorld: .page)
+
+        guard let text = value as? String,
+              let data = text.data(using: .utf8),
+              let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            throw QishuiError.message("Passport 页面返回异常")
+        }
+        let signatureLength = (json["signatureLength"] as? NSNumber)?.intValue ?? 0
+        let tokenLength = (json["msTokenLength"] as? NSNumber)?.intValue ?? 0
+        let browserInfoLength = (json["browserInfoLength"] as? NSNumber)?.intValue ?? 0
+        let tokenMatches = json["sessionTokenMatches"] as? Bool == true
+        guard signatureLength == 44, tokenLength == 120, browserInfoLength > 0, tokenMatches else {
+            BeansLogger.shared.log("Passport 签名校验失败：a_bogus=\(signatureLength) msToken=\(tokenLength) info=\(browserInfoLength) 匹配=\(tokenMatches)", level: .warn)
+            throw QishuiError.message("Passport 签名缺失（a_bogus/msToken 不一致）")
+        }
+        let status = (json["status"] as? NSNumber)?.intValue ?? 0
+        guard (200..<300).contains(status) else {
+            throw QishuiError.message("Passport 请求失败（HTTP \(status)）")
+        }
+        return PageResponse(status: status, text: json["text"] as? String ?? "")
     }
 
     // MARK: - 取码 / 轮询
 
     func qrCode() async throws -> QR {
-        try await prepare()
         let params: [String: String] = [
             "passport_jssdk_version": "2.4.13",
             "passport_jssdk_type": "normal",
@@ -117,20 +198,18 @@ final class QishuiPassportWeb {
             "need_short_url": "false",
             "is_new_login": "1",
         ]
-        guard let text = try await callJS(Self.qrScript, arguments: ["params": params]) as? String,
-              let json = try? JSONSerialization.jsonObject(with: Data(text.utf8)) as? [String: Any],
+        let response = try await send(path: "/passport/web/get_qrcode/", query: params)
+        guard let json = try? JSONSerialization.jsonObject(with: Data(response.text.utf8)) as? [String: Any],
               let payload = json["data"] as? [String: Any] else {
-            throw QishuiError.message("汽水扫码门票获取失败")
+            throw QishuiError.message("汽水扫码门票解析失败")
         }
         let token = Self.string(payload["token"])
         guard !token.isEmpty else { throw QishuiError.message("汽水扫码 token 缺失") }
-        let image = Self.imageData(Self.string(payload["qrcode"]))
         BeansLogger.shared.log("汽水 Passport 二维码就绪（bdms 已签名）", level: .info)
-        return QR(token: token, imageData: image)
+        return QR(token: token, imageData: Self.imageData(Self.string(payload["qrcode"])))
     }
 
     func poll(token: String) async throws -> Status {
-        try await prepare()
         let query: [String: String] = [
             "passport_jssdk_version": "2.4.13",
             "passport_jssdk_type": "normal",
@@ -138,16 +217,16 @@ final class QishuiPassportWeb {
             "aid": aid,
             "iid": Self.installID(),
         ]
-        let body: [String: String] = [
-            "need_logo": "false",
-            "need_short_url": "false",
-            "is_frontier": "false",
-            "token": token,
-            "is_new_login": "1",
-            "next": "https://api.qishui.com",
-        ]
-        guard let text = try await callJS(Self.pollScript, arguments: ["query": query, "body": body]) as? String,
-              let json = try? JSONSerialization.jsonObject(with: Data(text.utf8)) as? [String: Any] else {
+        let body = [
+            "need_logo=false",
+            "need_short_url=false",
+            "is_frontier=false",
+            "token=\(token)",
+            "is_new_login=1",
+            "next=https://api.qishui.com",
+        ].joined(separator: "&")
+        let response = try await send(path: "/passport/web/check_qrconnect/", query: query, method: "POST", body: body)
+        guard let json = try? JSONSerialization.jsonObject(with: Data(response.text.utf8)) as? [String: Any] else {
             return .waiting
         }
         let raw = Self.string((json["data"] as? [String: Any])?["status"]).lowercased()
@@ -157,10 +236,9 @@ final class QishuiPassportWeb {
         case "new", "", "1": return .waiting
         case "scanned", "scan", "2": return .scanned
         case "expired", "3": return .expired
-        case "confirmed", "success", "4":
-            return .confirmed
+        case "confirmed", "success", "4": return .confirmed
         default:
-            if ["success", "confirmed"].contains(Self.string(json["message"]).lowercased()) { return .confirmed }
+            if ["success", "confirmed"].contains(message.lowercased()) { return .confirmed }
             return .waiting
         }
     }
@@ -168,22 +246,28 @@ final class QishuiPassportWeb {
     // MARK: - Cookie
 
     func cookies() async -> [String: String] {
-        guard let store = webView?.configuration.websiteDataStore else { return [:] }
-        let list: [HTTPCookie] = await withCheckedContinuation { continuation in
-            store.httpCookieStore.getAllCookies { continuation.resume(returning: $0) }
-        }
         var result: [String: String] = [:]
-        // 汽水域优先，避免抖音域的 sessionid 覆盖
+        let list = await allCookies()
+        // 汽水域优先，避免抖音域 sessionid 覆盖
         let ordered = list.sorted { lhs, rhs in
-            let leftScore = lhs.domain.contains("qishui.com") ? 0 : 1
-            let rightScore = rhs.domain.contains("qishui.com") ? 0 : 1
-            return leftScore < rightScore
+            let left = lhs.domain.contains("qishui.com") ? 0 : 1
+            let right = rhs.domain.contains("qishui.com") ? 0 : 1
+            return left < right
         }
         for cookie in ordered where cookie.domain.contains("qishui.com") || cookie.domain.contains("douyin.com") {
             if result[cookie.name] == nil { result[cookie.name] = cookie.value }
         }
         return result
     }
+
+    private func allCookies() async -> [HTTPCookie] {
+        guard let store = webView?.configuration.websiteDataStore else { return [] }
+        return await withCheckedContinuation { continuation in
+            store.httpCookieStore.getAllCookies { continuation.resume(returning: $0) }
+        }
+    }
+
+    // MARK: - 工具
 
     private static func installID() -> String {
         let key = "beans.qishui.passport.iid"
@@ -211,7 +295,6 @@ final class QishuiPassportWeb {
         }
     }
 
-    /// 状态只在变化时打日志，避免轮询刷屏；同时留一条 debug 原始状态便于排查
     private static var lastLoggedStatus = ""
     private static func logStatus(_ status: String, message: String) {
         guard status != lastLoggedStatus else { return }
