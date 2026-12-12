@@ -196,6 +196,7 @@ final class QishuiMusicAPI {
     }
 
     private func fetchQishuiQRCode() async throws -> QRLogin {
+        Self.lastQishuiQRState = ""
         var comps = URLComponents(string: apiBase + "/passport/web/get_qrcode/")
         comps?.queryItems = [
             URLQueryItem(name: "passport_jssdk_version", value: "2.4.13"),
@@ -364,6 +365,13 @@ final class QishuiMusicAPI {
         }
         let redirect = Self.stringValue(Self.deepFind(json, keys: ["redirect_url", "redirect"]))
         let inlineSession = Self.stringValue(Self.deepFind(json, keys: ["sessionid", "session_id"]))
+
+        // 状态只在变化时记一次，避免 2 秒一条刷屏
+        if state != Self.lastQishuiQRState {
+            Self.lastQishuiQRState = state
+            let rawText = String(data: data, encoding: .utf8) ?? ""
+            BeansLogger.shared.log("汽水扫码状态：\(state.isEmpty ? "空" : state) 原文=\(rawText.prefix(140))", level: .info)
+        }
 
         if state.contains("expire") || state == "4" { return .expired }
         if state.contains("refus") || state.contains("cancel") || state.contains("reject") {
@@ -840,6 +848,9 @@ final class QishuiMusicAPI {
     private static let mobileUA = "Mozilla/5.0 (iPhone; CPU iPhone OS 16_6 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/16.6 Mobile/15E148 Safari/604.1"
 
     /// PC 接口所需的静态设备头（PC 客户端按版本内置，用于通过风控特征校验）
+    /// 轮询状态变化记录，避免重复刷日志
+    private static var lastQishuiQRState = ""
+
     private static let xHelios = "SicAACJWDNiSHEX4DSBVXo3+TNXAHXt9Af6CkPaMTmSX1Jcg"
     private static let xMedusa = "GBR+aez8IZPMw6JSzT62GUzbH3GODwMBg7ZESAAAAQk/GduVkAZWRUCTX0SGSLVDDQ/gYOFKM/adGsI29F3FyR/OAoj+AK7fOY1Pe1po0w3w850g3Y0xvZOEl35RaWIynTM+dvmKmsQLoBG2LPT9eoaLqF8pi6MjvRdIJK8PMnnwDYrreh4OQ85zqzZdCFytOf6cXPH4NImgdUgBceuFfUtCN8ZdI3bRTDD28J8OxDK8vsWjdzimSPNTIe6C2EKel/U+PcqXfkbs/ZWCvHyxmqgrLfu5tHAtnXuEbQf6J53G8I6wdY8JQ5wm8+7o37XUiWC8FCB6y+09/aB9q4LTwNEMOlv50fAQg/bT9RgB6+7jF+7RXZyIuNkXAuJb2uZeBSzfJVvw6VITls5AFSOdNu376GqKGm4T6M8V9HzT2L8cW8smYgNG6HJPjd3iVVcv8fjeJeAGolEPMBbBvbAjJCSQAOY6jo/RGbRvOUsDyZgJ6fEp8ncjXIcK6Nw1GSPOv7AXWILqyt5sBpFDvPlpJTqih5TWbmWSEBc52+OPX2DJKknmz4qBPrRdJ7QvtxA5nrLDBjc3doDJa2iv1FE/7nUQoGJ5njCFw2BYfT9LE3kxDVUtWzmYLtxzkFGpuhGdAuRYSSC2LiCgbGcaqIkDrUpa2yaVZNimFJi3s08+OCUllT5aQQIh/mv02EEXGXi1IV7UCWqTNEdzjZrat6P2rNQbG0DYXvj3sbTJX8+7mS/c6LD5sWZ4UjKiVo4PMRknYHv3syjwX4VuvF49u/+fHYWtv72Y+buTO0iuGDxIiOk6kNElV895F40J6WpZ59nPpg7Qum8ndQHko5xqtdAXIB/l//3/v+/3//8AAA=="
 
