@@ -53,6 +53,13 @@ final class QishuiMusicAPI {
         case error(String)
     }
 
+    /// 歌单接口参数档位（风控对不同指纹敏感度不同）
+    private enum PlaylistRequestMode: String, CaseIterable {
+        case qishuiDefault = "官方默认"
+        case minimal = "精简"
+        case full = "完整"
+    }
+
     private let apiBase = "https://api.qishui.com"
     private let passportBase = "https://sso.douyin.com"
     private let nextPage = "https://www.douyin.com/"
@@ -513,20 +520,20 @@ final class QishuiMusicAPI {
         guard auth.isLoggedIn else { return [] }
 
         var lastError: Error?
-        // 风控（ERR_REQUEST_FORBIDDEN）偶尔只挑某种 Cookie 组合，逐档退让：
-        // 1) 只发 sessionid  2) sessionid + uid_tt  3) 完整 Cookie 串
-        // 每档再分别试「完整 PC 参数」和「只带 aid/iid/version_code」。
+        // 风控（ERR_REQUEST_FORBIDDEN）同时受「Cookie 组合」和「请求指纹」影响，逐档退让：
+        // Cookie：sessionid → sessionid+uid_tt → 完整串
+        // 参数：官方默认（固定 iid、不带签名头）→ 精简 → 完整 PC 参数
         for (label, cookie) in Self.pcCookieVariants() {
-            for minimal in [false, true] {
+            for mode in Self.PlaylistRequestMode.allCases {
                 do {
-                    let list = try await fetchUserPlaylists(cookieHeader: cookie, minimalParams: minimal)
+                    let list = try await fetchUserPlaylists(cookieHeader: cookie, mode: mode)
                     if !list.isEmpty {
-                        BeansLogger.shared.log("汽水歌单命中：cookie=\(label) 精简参数=\(minimal) 数量=\(list.count)", level: .info)
+                        BeansLogger.shared.log("汽水歌单命中：cookie=\(label) 参数=\(mode.rawValue) 数量=\(list.count)", level: .info)
                         return list
                     }
                 } catch {
                     lastError = error
-                    BeansLogger.shared.log("汽水歌单尝试失败：cookie=\(label) 精简参数=\(minimal) 原因=\(error.localizedDescription)", level: .warn)
+                    BeansLogger.shared.log("汽水歌单尝试失败：cookie=\(label) 参数=\(mode.rawValue) 原因=\(error.localizedDescription)", level: .warn)
                 }
             }
         }
@@ -542,24 +549,41 @@ final class QishuiMusicAPI {
     }
 
     /// 单次 /luna/pc/me/playlist 请求
-    private func fetchUserPlaylists(cookieHeader: String, minimalParams: Bool) async throws -> [Playlist] {
+    private func fetchUserPlaylists(cookieHeader: String, mode: PlaylistRequestMode) async throws -> [Playlist] {
         var comps = URLComponents(string: apiBase + "/luna/pc/me/playlist")
-        if minimalParams {
+        switch mode {
+        case .qishuiDefault:
+            comps?.queryItems = [
+                URLQueryItem(name: "aid", value: aid),
+                URLQueryItem(name: "iid", value: Self.fixedPCIid),
+                URLQueryItem(name: "version_code", value: "30020100"),
+            ]
+        case .minimal:
             comps?.queryItems = [
                 URLQueryItem(name: "aid", value: aid),
                 URLQueryItem(name: "iid", value: iid),
                 URLQueryItem(name: "version_code", value: "30020100"),
             ]
-        } else {
+        case .full:
             comps?.queryItems = pcQuery().map { URLQueryItem(name: $0.0, value: $0.1) }
         }
         guard let url = comps?.url else { throw QishuiError.message("汽水歌单地址构造失败") }
 
         var request = URLRequest(url: url)
         request.httpMethod = "GET"
-        var headers = pcHeaders(cookieHeader: cookieHeader)
-        headers["X-Helios"] = Self.xHelios
-        headers["X-Medusa"] = Self.xMedusa
+        // 与 qishui-api 对齐：默认档只用官方 PC UA、不带签名头；其余档才带 X-Helios/X-Medusa
+        var headers: [String: String] = [
+            "User-Agent": mode == .qishuiDefault ? Self.pcUAOld : pcUA,
+            "Accept": "application/json",
+            "Content-Type": "application/json; charset=utf-8",
+        ]
+        if mode != .qishuiDefault {
+            headers["X-Helios"] = Self.xHelios
+            headers["X-Medusa"] = Self.xMedusa
+        }
+        if !cookieHeader.isEmpty {
+            headers["Cookie"] = cookieHeader
+        }
         for (key, value) in headers {
             request.setValue(value, forHTTPHeaderField: key)
         }
@@ -866,6 +890,10 @@ final class QishuiMusicAPI {
     /// PC 接口所需的静态设备头（PC 客户端按版本内置，用于通过风控特征校验）
     /// 轮询状态变化记录，避免重复刷日志
     private static var lastQishuiQRState = ""
+
+    /// qishui-api 用的固定 PC 设备标识，比随机 iid 更少触发风控
+    private static let fixedPCIid = "27960026095955"
+    private static let pcUAOld = "LunaPC/3.0.0(290101097)"
 
     private static let xHelios = "SicAACJWDNiSHEX4DSBVXo3+TNXAHXt9Af6CkPaMTmSX1Jcg"
     private static let xMedusa = "GBR+aez8IZPMw6JSzT62GUzbH3GODwMBg7ZESAAAAQk/GduVkAZWRUCTX0SGSLVDDQ/gYOFKM/adGsI29F3FyR/OAoj+AK7fOY1Pe1po0w3w850g3Y0xvZOEl35RaWIynTM+dvmKmsQLoBG2LPT9eoaLqF8pi6MjvRdIJK8PMnnwDYrreh4OQ85zqzZdCFytOf6cXPH4NImgdUgBceuFfUtCN8ZdI3bRTDD28J8OxDK8vsWjdzimSPNTIe6C2EKel/U+PcqXfkbs/ZWCvHyxmqgrLfu5tHAtnXuEbQf6J53G8I6wdY8JQ5wm8+7o37XUiWC8FCB6y+09/aB9q4LTwNEMOlv50fAQg/bT9RgB6+7jF+7RXZyIuNkXAuJb2uZeBSzfJVvw6VITls5AFSOdNu376GqKGm4T6M8V9HzT2L8cW8smYgNG6HJPjd3iVVcv8fjeJeAGolEPMBbBvbAjJCSQAOY6jo/RGbRvOUsDyZgJ6fEp8ncjXIcK6Nw1GSPOv7AXWILqyt5sBpFDvPlpJTqih5TWbmWSEBc52+OPX2DJKknmz4qBPrRdJ7QvtxA5nrLDBjc3doDJa2iv1FE/7nUQoGJ5njCFw2BYfT9LE3kxDVUtWzmYLtxzkFGpuhGdAuRYSSC2LiCgbGcaqIkDrUpa2yaVZNimFJi3s08+OCUllT5aQQIh/mv02EEXGXi1IV7UCWqTNEdzjZrat6P2rNQbG0DYXvj3sbTJX8+7mS/c6LD5sWZ4UjKiVo4PMRknYHv3syjwX4VuvF49u/+fHYWtv72Y+buTO0iuGDxIiOk6kNElV895F40J6WpZ59nPpg7Qum8ndQHko5xqtdAXIB/l//3/v+/3//8AAA=="
