@@ -29,11 +29,18 @@ enum QishuiError: LocalizedError {
 final class QishuiMusicAPI {
     static let shared = QishuiMusicAPI()
 
+    /// 扫码门槛：汽水 PC passport 拿到的 sessionid 才是汽水接口认的
+    enum QRChannel: Equatable {
+        case qishui
+        case douyin
+    }
+
     /// 扫码门票：二维码图（服务端直出 base64 PNG）或二维码内容链接
     struct QRLogin: Equatable {
         let token: String
         let imageData: Data?
         let scanURL: String
+        var channel: QRChannel = .douyin
     }
 
     enum QRState: Equatable {
@@ -170,6 +177,57 @@ final class QishuiMusicAPI {
     // MARK: - 抖音 passport 扫码登录
 
     func fetchQRCode() async throws -> QRLogin {
+        // 先走汽水 PC passport（aid 386088），拿到的 sessionid 才能过 /luna/pc 的鉴权
+        if let qr = try? await fetchQishuiQRCode() { return qr }
+        let qr = try await fetchDouyinQRCode()
+        return qr
+    }
+
+    private func fetchQishuiQRCode() async throws -> QRLogin {
+        var comps = URLComponents(string: apiBase + "/passport/web/get_qrcode/")
+        comps?.queryItems = [
+            URLQueryItem(name: "passport_jssdk_version", value: "2.4.13"),
+            URLQueryItem(name: "passport_jssdk_type", value: "normal"),
+            URLQueryItem(name: "is_from_ttaccountsdk", value: "1"),
+            URLQueryItem(name: "aid", value: aid),
+            URLQueryItem(name: "next", value: apiBase),
+            URLQueryItem(name: "need_logo", value: "false"),
+            URLQueryItem(name: "need_short_url", value: "false"),
+            URLQueryItem(name: "is_new_login", value: "1"),
+        ]
+        guard let url = comps?.url else { throw QishuiError.message("汽水二维码地址构造失败") }
+
+        var request = URLRequest(url: url)
+        request.httpMethod = "GET"
+        request.setValue(browserUA, forHTTPHeaderField: "User-Agent")
+        request.setValue(apiBase, forHTTPHeaderField: "Referer")
+
+        let (data, response) = try await redirectSession.data(for: request)
+        guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode) else {
+            throw QishuiError.message("汽水二维码接口返回异常")
+        }
+        guard let json = try? JSONSerialization.jsonObject(with: data) else {
+            throw QishuiError.message("汽水二维码数据解析失败")
+        }
+
+        let token = Self.stringValue(Self.deepFind(json, keys: ["token", "qrcode_token", "key"]))
+        var imageData: Data?
+        let scanURL = Self.stringValue(Self.deepFind(json, keys: ["qrcode_index_url", "login_url", "scan_url"]))
+        if let raw = Self.deepFind(json, keys: ["qrcode", "qrcode_image", "image"]) as? String {
+            if raw.hasPrefix("http"), let imageURL = URL(string: raw),
+               let (imageBytes, _) = try? await redirectSession.data(from: imageURL) {
+                imageData = imageBytes
+            } else {
+                imageData = Self.decodeBase64Image(raw)
+            }
+        }
+        guard !token.isEmpty, imageData != nil || !scanURL.isEmpty else {
+            throw QishuiError.message("汽水二维码生成失败")
+        }
+        return QRLogin(token: token, imageData: imageData, scanURL: scanURL, channel: .qishui)
+    }
+
+    private func fetchDouyinQRCode() async throws -> QRLogin {
         var comps = URLComponents(string: passportBase + "/get_qrcode/")
         comps?.queryItems = [
             URLQueryItem(name: "aid", value: "6383"),
@@ -207,7 +265,90 @@ final class QishuiMusicAPI {
         return QRLogin(token: token, imageData: imageData, scanURL: scanURL)
     }
 
-    func pollQR(token: String) async throws -> QRState {
+    func pollQR(token: String, channel: QRChannel = .douyin) async throws -> QRState {
+        switch channel {
+        case .qishui: return try await pollQishuiQR(token: token)
+        case .douyin: return try await pollDouyinQR(token: token)
+        }
+    }
+
+    private func pollQishuiQR(token: String) async throws -> QRState {
+        var comps = URLComponents(string: apiBase + "/passport/web/check_qrconnect/")
+        comps?.queryItems = [
+            URLQueryItem(name: "passport_jssdk_version", value: "2.4.13"),
+            URLQueryItem(name: "passport_jssdk_type", value: "normal"),
+            URLQueryItem(name: "is_from_ttaccountsdk", value: "1"),
+            URLQueryItem(name: "aid", value: aid),
+            URLQueryItem(name: "iid", value: iid),
+        ]
+        guard let url = comps?.url else { return .error("汽水轮询地址构造失败") }
+
+        var request = URLRequest(url: url)
+        request.httpMethod = "POST"
+        request.setValue(browserUA, forHTTPHeaderField: "User-Agent")
+        request.setValue("application/x-www-form-urlencoded", forHTTPHeaderField: "Content-Type")
+        request.httpBody = Self.formBody([
+            "need_logo": "false",
+            "need_short_url": "false",
+            "is_frontier": "true",
+            "token": token,
+            "is_new_login": "1",
+            "next": apiBase,
+        ])
+
+        let (data, response) = try await redirectSession.data(for: request)
+        guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode) else {
+            return .waiting
+        }
+        guard let json = try? JSONSerialization.jsonObject(with: data) else { return .waiting }
+
+        let status = Self.intValue(Self.deepFind(json, keys: ["status", "qr_status", "state"]))
+        let redirect = Self.stringValue(Self.deepFind(json, keys: ["redirect_url", "redirect"]))
+
+        if status == 4 { return .expired }
+        if status == 5 || (status == 3 && !redirect.isEmpty) {
+            do {
+                let nickname = try await completeQishuiLogin(redirectURL: redirect)
+                return .success(nickname)
+            } catch {
+                return .error(error.localizedDescription)
+            }
+        }
+        if status == 2 || status == 3 { return .scanned }
+        return .waiting
+    }
+
+    /// 汽水 passport 确认后，sessionid 已随 Set-Cookie 落到共享存储，直接收 qishui 域
+    private func completeQishuiLogin(redirectURL: String) async throws -> String {
+        if let url = URL(string: redirectURL) {
+            var request = URLRequest(url: url)
+            request.setValue(browserUA, forHTTPHeaderField: "User-Agent")
+            _ = try? await redirectSession.data(for: request)
+        }
+
+        let harvested = Self.harvestPassportCookies()
+        guard !harvested.isEmpty else {
+            throw QishuiError.message("汽水扫码已确认，但没取到 sessionid，请重试或改用粘贴 Cookie")
+        }
+        let profile = await validate(cookies: harvested)
+        QishuiMusicAuth.shared.importCookies(harvested, nickname: profile?.nickname, uid: profile?.uid)
+        Self.clearPassportCookies()
+        let nickname = profile?.nickname ?? QishuiMusicAuth.shared.nickname
+        return nickname.isEmpty ? "汽水音乐用户" : nickname
+    }
+
+    private static func formBody(_ fields: [String: String]) -> Data? {
+        var allowed = CharacterSet.alphanumerics
+        allowed.insert(charactersIn: "-._~")
+        let entries: [String] = fields.map { (key, value) -> String in
+            let encodedKey = key.addingPercentEncoding(withAllowedCharacters: allowed) ?? key
+            let encodedValue = value.addingPercentEncoding(withAllowedCharacters: allowed) ?? value
+            return encodedKey + "=" + encodedValue
+        }
+        return entries.joined(separator: "&").data(using: .utf8)
+    }
+
+    private func pollDouyinQR(token: String) async throws -> QRState {
         var comps = URLComponents(string: passportBase + "/check_qrconnect/")
         comps?.queryItems = [
             URLQueryItem(name: "aid", value: "6383"),

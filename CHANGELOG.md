@@ -1,5 +1,13 @@
 # Beans Music 更新日志
 
+## 1.6.11
+
+### 修复与调整
+
+- 扫码登录改走**汽水 PC passport**（`api.qishui.com/passport/web/*`，aid 386088，next=api.qishui.com），拿到的 sessionid 才是汽水接口认的；失败自动回退抖音 web 通道。
+- 抖音网页登录保留，但提示：音乐库若提示风控拦截，请改用扫码走汽水通道。
+- 二维码图片兼容服务端直出 base64 与图片 URL 两种形式。
+
 ## 1.6.10
 
 ### 修复与调整

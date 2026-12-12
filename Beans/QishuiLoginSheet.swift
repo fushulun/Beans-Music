@@ -80,7 +80,7 @@ struct QishuiWebLoginPanel: View {
     var body: some View {
         let _ = theme.accent
         VStack(spacing: 10) {
-            Text("在下方抖音网页里登录（扫码或手机号都行），登录完成后手动点「同步登录状态」")
+            Text("在下方抖音网页里登录（扫码或手机号都行），登录完成后手动点「同步登录状态」。若音乐库提示风控拦截，请改用「扫码登录」走汽水通道。")
                 .font(BeansFont.appFont(12))
                 .foregroundStyle(Color.beansComment)
                 .multilineTextAlignment(.center)
@@ -190,7 +190,7 @@ struct QishuiQRLoginPanel: View {
 
             statusView
 
-            Text("汽水音乐用抖音账号登录。扫码确认后会自动回收登录态；接口偶发变动时，改用「网页登录」或「粘贴Cookie」最稳。")
+            Text("优先走汽水 PC 通道（aid 386088）生成二维码，请用抖音 App 扫码确认。这条通道拿到的 sessionid 才能同步汽水歌单；失败时回退抖音网页通道。")
                 .font(BeansFont.appFont(11))
                 .foregroundStyle(Color.beansComment)
                 .multilineTextAlignment(.center)
@@ -282,7 +282,7 @@ struct QishuiQRLoginPanel: View {
                 await MainActor.run {
                     qr = fresh
                     status = .waiting
-                    startPolling(token: fresh.token)
+                    startPolling(fresh)
                 }
             } catch {
                 await MainActor.run { status = .error(error.localizedDescription) }
@@ -290,11 +290,13 @@ struct QishuiQRLoginPanel: View {
         }
     }
 
-    private func startPolling(token: String) {
+    private func startPolling(_ login: QishuiMusicAPI.QRLogin) {
+        let token = login.token
+        let channel = login.channel
         timer = Timer.scheduledTimer(withTimeInterval: 2, repeats: true) { _ in
             Task {
                 do {
-                    let state = try await QishuiMusicAPI.shared.pollQR(token: token)
+                    let state = try await QishuiMusicAPI.shared.pollQR(token: token, channel: channel)
                     await MainActor.run { handle(state) }
                 } catch {
                     // 网络抖动：跳过本轮，等下一次轮询
