@@ -227,7 +227,8 @@ final class QishuiMusicAPI {
         }
 
         let token = Self.stringValue(Self.deepFind(json, keys: ["token", "qrcode_token", "key"]))
-        let cookies = Self.parseSetCookieHeader(http.value(forHTTPHeaderField: "Set-Cookie") ?? "")
+        var cookies = Self.parseSetCookieHeader(http.value(forHTTPHeaderField: "Set-Cookie") ?? "")
+        if cookies.isEmpty { cookies = Self.currentQishuiCookieHeader() }
         var imageData: Data?
         if let raw = Self.deepFind(json, keys: ["qrcode", "qrcode_image", "image"]) as? String {
             if raw.hasPrefix("http"), let imageURL = URL(string: raw),
@@ -257,6 +258,7 @@ final class QishuiMusicAPI {
     /// 把 Set-Cookie 头粗略还原成 Cookie 串（Expires 里的逗号会把多条粘在一起）
     private static func parseSetCookieHeader(_ raw: String) -> String {
         guard !raw.isEmpty else { return "" }
+        let blocked: Set<String> = ["expires", "path", "domain", "max-age", "samesite", "secure", "httponly", "version", "comment"]
         var pairs: [String] = []
         for fragment in raw.components(separatedBy: ",") {
             let head = fragment.split(separator: ";").first.map(String.init) ?? ""
@@ -264,9 +266,19 @@ final class QishuiMusicAPI {
             guard kv.count == 2 else { continue }
             let name = kv[0].trimmingCharacters(in: .whitespaces)
             let value = kv[1].trimmingCharacters(in: .whitespaces)
-            guard !name.isEmpty, !value.isEmpty, !name.contains(" ") else { continue }
+            guard !name.isEmpty, !value.isEmpty, !blocked.contains(name.lowercased()) else { continue }
+            guard name.rangeOfCharacter(from: CharacterSet(charactersIn: " \t\n=\"',;")) == nil else { continue }
             pairs.append(name + "=" + value)
         }
+        return pairs.joined(separator: "; ")
+    }
+
+    /// 共享 Cookie 存储里当前 qishui 域 Cookie（比手工解析 Set-Cookie 更干净）
+    private static func currentQishuiCookieHeader() -> String {
+        let pairs = (HTTPCookieStorage.shared.cookies ?? [])
+            .filter { $0.domain.lowercased().contains("qishui.com") }
+            .filter { !$0.name.isEmpty && !$0.value.isEmpty }
+            .map { $0.name + "=" + $0.value }
         return pairs.joined(separator: "; ")
     }
 
@@ -332,8 +344,9 @@ final class QishuiMusicAPI {
         request.httpMethod = "POST"
         request.setValue(browserUA, forHTTPHeaderField: "User-Agent")
         request.setValue("application/x-www-form-urlencoded", forHTTPHeaderField: "Content-Type")
-        if !cookies.isEmpty {
-            request.setValue(cookies, forHTTPHeaderField: "Cookie")
+        let effectiveCookies = cookies.isEmpty ? Self.currentQishuiCookieHeader() : cookies
+        if !effectiveCookies.isEmpty {
+            request.setValue(effectiveCookies, forHTTPHeaderField: "Cookie")
         }
         request.httpBody = Self.formBody([
             "need_logo": "false",
@@ -370,7 +383,10 @@ final class QishuiMusicAPI {
         if state != Self.lastQishuiQRState {
             Self.lastQishuiQRState = state
             let rawText = String(data: data, encoding: .utf8) ?? ""
-            BeansLogger.shared.log("汽水扫码状态：\(state.isEmpty ? "空" : state) 原文=\(rawText.prefix(140))", level: .info)
+            BeansLogger.shared.log(
+                "汽水扫码状态：\(state.isEmpty ? "空" : state) cookie=\(effectiveCookies.isEmpty ? "无" : "有") 原文=\(rawText.prefix(140))",
+                level: .info
+            )
         }
 
         if state.contains("expire") || state == "4" { return .expired }

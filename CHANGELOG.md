@@ -1,5 +1,13 @@
 # Beans Music 更新日志
 
+## 1.6.17
+
+### 修复与调整
+
+- 扫码轮询的 Cookie 改为「共享存储里 qishui 域 Cookie」兜底：`Set-Cookie` 拿不到时也能带上 `passport_csrf_token`，避免每轮请求开新会话导致一直 `new`。
+- `Set-Cookie` 解析过滤 `Expires/Path/Domain` 等垃圾片段，不再污染 Cookie 头。
+- 状态日志补 `cookie=有/无`，一眼看出轮询有没有带会话。
+
 ## 1.6.16
 
 ### 修复与调整
