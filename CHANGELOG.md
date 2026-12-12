@@ -1,5 +1,13 @@
 # Beans Music 更新日志
 
+## 1.6.9
+
+### 修复与调整
+
+- 修复音乐库「我的汽水歌单」始终为 0：`/luna/pc/me/playlist` 改为 GET（原来误用 POST）。
+- 新增 `/luna/pc/me/collection/mixed` 兜底：主接口返回空时从收藏混合流里捞歌单实体。
+- 歌单同步增加诊断日志（status_code、顶层 keys、playlists 条数），便于定位接口变动。
+
 ## 1.6.8
 
 ### 新增与优化

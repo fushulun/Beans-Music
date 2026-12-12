@@ -276,7 +276,7 @@ final class QishuiMusicAPI {
 
     // MARK: - 音乐库：我的歌单 / 歌单歌曲 / 播放地址
 
-    /// 当前账号的汽水歌单。走 PC 接口 POST /luna/pc/me/playlist，必须带登录 Cookie。
+    /// 当前账号的汽水歌单。GET /luna/pc/me/playlist（aid/iid/version_code + 登录 Cookie）。
     func userPlaylists() async throws -> [Playlist] {
         let auth = QishuiMusicAuth.shared
         guard auth.isLoggedIn else { return [] }
@@ -286,23 +286,75 @@ final class QishuiMusicAPI {
         guard let url = comps?.url else { throw QishuiError.message("汽水歌单地址构造失败") }
 
         var request = URLRequest(url: url)
-        request.httpMethod = "POST"
-        for (key, value) in pcHeaders(cookieHeader: auth.cookieHeader) {
+        request.httpMethod = "GET"
+        var headers = pcHeaders(cookieHeader: auth.cookieHeader)
+        headers["X-Helios"] = Self.xHelios
+        headers["X-Medusa"] = Self.xMedusa
+        for (key, value) in headers {
             request.setValue(value, forHTTPHeaderField: key)
         }
-        let body: [String: Any] = ["cursor": 0, "count": 100]
-        request.httpBody = try? JSONSerialization.data(withJSONObject: body)
 
         let (data, response) = try await session.data(for: request)
         guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode) else {
             throw QishuiError.message("汽水歌单接口返回异常")
         }
+        guard !data.isEmpty else {
+            BeansLogger.shared.log("汽水歌单响应为空：接口可能需要签名头，或 Cookie 已失效", level: .warn)
+            return []
+        }
         guard let json = try? JSONSerialization.jsonObject(with: data) else { return [] }
         if let message = Self.apiStatusMessage(json) {
+            BeansLogger.shared.log("汽水歌单接口报错：\(message)", level: .error)
             throw QishuiError.message(message)
         }
-        guard let list = Self.playlistArray(from: json) else { return [] }
-        return list.compactMap { Self.playlist(from: $0) }
+
+        let raw = Self.playlistArray(from: json) ?? []
+        let topKeys = (json as? [String: Any])?.keys.sorted().joined(separator: ",") ?? "-"
+        let total = Self.intValue(Self.deepFind(json, keys: ["total_num", "total"]))
+        BeansLogger.shared.log("汽水歌单解析：playlists=\(raw.count) total=\(total) 顶层 keys=\(topKeys)", level: .info)
+        let playlists = raw.compactMap { Self.playlist(from: $0) }
+        if !playlists.isEmpty { return playlists }
+
+        // 兜底：我的收藏混合流里也带歌单实体，me/playlist 返回空时再捞一次
+        let fallback = await collectionPlaylists()
+        if !fallback.isEmpty {
+            BeansLogger.shared.log("汽水歌单走收藏混合流兜底：\(fallback.count) 个", level: .info)
+        }
+        return fallback
+    }
+
+    /// /luna/pc/me/collection/mixed 里的歌单实体
+    private func collectionPlaylists() async -> [Playlist] {
+        var comps = URLComponents(string: apiBase + "/luna/pc/me/collection/mixed")
+        comps?.queryItems = pcQuery().map { URLQueryItem(name: $0.0, value: $0.1) }
+        guard let url = comps?.url else { return [] }
+
+        var request = URLRequest(url: url)
+        request.httpMethod = "GET"
+        var headers = pcHeaders(cookieHeader: QishuiMusicAuth.shared.cookieHeader)
+        headers["X-Helios"] = Self.xHelios
+        headers["X-Medusa"] = Self.xMedusa
+        for (key, value) in headers {
+            request.setValue(value, forHTTPHeaderField: key)
+        }
+
+        guard let (data, response) = try? await session.data(for: request),
+              let http = response as? HTTPURLResponse,
+              (200..<300).contains(http.statusCode),
+              !data.isEmpty,
+              let json = try? JSONSerialization.jsonObject(with: data) else { return [] }
+        if Self.apiStatusMessage(json) != nil { return [] }
+
+        var seen = Set<Int>()
+        var playlists: [Playlist] = []
+        Self.walkJSON(json) { dict in
+            guard let entity = dict["entity"] as? [String: Any],
+                  let raw = entity["playlist"] as? [String: Any],
+                  let playlist = Self.playlist(from: raw),
+                  seen.insert(playlist.id).inserted else { return }
+            playlists.append(playlist)
+        }
+        return playlists
     }
 
     /// 歌单歌曲。PC 接口一次返回整页 media_resources，字段形状为
@@ -531,6 +583,16 @@ final class QishuiMusicAPI {
         let keys = ["playlists", "playlist_list", "collection_list", "mix_items", "items"]
         if let hit = deepFind(json, keys: keys) as? [[String: Any]] { return hit }
         return nil
+    }
+
+    /// 深度遍历所有字典节点
+    private static func walkJSON(_ node: Any, _ visit: ([String: Any]) -> Void) {
+        if let dict = node as? [String: Any] {
+            visit(dict)
+            for (_, value) in dict { walkJSON(value, visit) }
+        } else if let array = node as? [Any] {
+            for value in array { walkJSON(value, visit) }
+        }
     }
 
     private static func playlist(from dict: [String: Any]) -> Playlist? {
