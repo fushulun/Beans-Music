@@ -119,11 +119,10 @@ final class QishuiPassportWeb {
 
     private func prepare() async throws {
         if prepared, webView != nil { return }
+        let sdk = try await loadSDK()
         if webView == nil {
-            let sdk = try await loadSDK()
             let configuration = WKWebViewConfiguration()
             configuration.websiteDataStore = .nonPersistent()
-            // 用 WKUserScript 注入，绕过页面 CSP 对跨域 <script> 的拦截
             configuration.userContentController.addUserScript(
                 WKUserScript(source: sdk, injectionTime: .atDocumentStart, forMainFrameOnly: true)
             )
@@ -135,11 +134,28 @@ final class QishuiPassportWeb {
 
         for _ in 0..<80 {
             let state = (try? await webView.evaluateJavaScript("document.readyState")) as? String
-            if state == "complete", let host = webView.url?.host, host.contains("qishui.com") { break }
+            if state == "complete" { break }
             try await Task.sleep(nanoseconds: 250_000_000)
         }
-        let sdk = try await loadSDK()
-        // WKUserScript 在某些非 HTML 文档上不生效，这里再用 evaluateJavaScript 直接注入兜底
+
+        // 根路径可能 302 到营销站，必须先确保 origin 就是 api.qishui.com
+        var origin = (try? await webView.evaluateJavaScript("location.origin")) as? String ?? ""
+        BeansLogger.shared.log("Passport 页面 origin：\(origin.isEmpty ? "(空)" : origin)", level: .info)
+        if origin != "https://api.qishui.com" {
+            if let target = URL(string: "https://api.qishui.com/passport/web/get_qrcode/") {
+                webView.load(URLRequest(url: target))
+            }
+            for _ in 0..<60 {
+                try await Task.sleep(nanoseconds: 250_000_000)
+                origin = (try? await webView.evaluateJavaScript("location.origin")) as? String ?? ""
+                if origin == "https://api.qishui.com" { break }
+            }
+            BeansLogger.shared.log("Passport 页面 origin（重定向后）：\(origin.isEmpty ? "(空)" : origin)", level: .info)
+            guard origin == "https://api.qishui.com" else {
+                throw QishuiError.message("Passport 页面 origin 异常：\(origin.isEmpty ? "(空)" : origin)")
+            }
+        }
+
         let kind = (try? await webView.evaluateJavaScript("typeof window.bdms")) as? String ?? "undefined"
         BeansLogger.shared.log("Passport 页面 bdms 初始状态：\(kind)", level: .debug)
         if kind == "undefined" {

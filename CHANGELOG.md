@@ -1,5 +1,12 @@
 # Beans Music 更新日志
 
+## 1.6.35
+
+### 修复
+
+- 登录前强制校准页面 origin：`api.qishui.com` 根路径会 302 到别的站，导致页面内请求报 `Error: origin`；现在检测到 origin 不对就重新加载 `api.qishui.com` 下的文档，并打印校准前后 origin。
+- 文档重新加载后再次注入 SDK，避免导航清空 `window.bdms`。
+
 ## 1.6.34
 
 ### 修复
