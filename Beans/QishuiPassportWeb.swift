@@ -22,6 +22,7 @@ final class QishuiPassportWeb {
         case scanned
         case expired
         case confirmed
+        case verification
     }
 
     private let aid = "386088"
@@ -297,6 +298,12 @@ final class QishuiPassportWeb {
         }
         var json = decode(response.text)
         var code = ((json?["data"] as? [String: Any])?["error_code"] as? NSNumber)?.intValue ?? 0
+        // 2046：平台要求安全验证，先把决策载荷完整打出来，别再瞎猜
+        if code == 2046 {
+            let payload = String(decoding: (try? JSONSerialization.data(withJSONObject: json ?? [:])) ?? Data(), as: UTF8.self)
+            BeansLogger.shared.log("汽水安全验证 2046 载荷：\(payload.prefix(600))", level: .warn)
+            return .verification
+        }
         // 照 Coda：7 / 1049 / 2156 视为可恢复抖动，最多重试 3 次、每次退避 5 秒
         if [7, 1049, 2156].contains(code) {
             if Self.transientFailures < 3 {

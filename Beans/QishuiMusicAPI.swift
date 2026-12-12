@@ -379,6 +379,8 @@ final class QishuiMusicAPI {
             return .scanned
         case .expired:
             return .expired
+        case .verification:
+            return .error("平台要求安全验证（2046），完成安全验证后再试")
         case .confirmed:
             let cookies = await QishuiPassportWeb.shared.cookies()
             guard !cookies.isEmpty else {
