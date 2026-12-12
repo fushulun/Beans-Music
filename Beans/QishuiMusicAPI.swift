@@ -381,6 +381,12 @@ final class QishuiMusicAPI {
             return .expired
         case .verification:
             return .error("平台要求安全验证（2046），完成安全验证后再试")
+        case .busy:
+            // WebKit 签名通道连续 2156：改用原生 HTTP + 同一份 Cookie 再问一次
+            let cookies = await QishuiPassportWeb.shared.cookies()
+            let header = Self.cookieHeader(from: cookies) ?? ""
+            BeansLogger.shared.log("汽水轮询切换原生 HTTP 通道（cookie=\(header.isEmpty ? "无" : "有")）", level: .info)
+            return try await pollQishuiQR(token: token, cookies: header)
         case .confirmed:
             let cookies = await QishuiPassportWeb.shared.cookies()
             guard !cookies.isEmpty else {

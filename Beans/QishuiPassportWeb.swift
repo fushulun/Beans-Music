@@ -23,6 +23,7 @@ final class QishuiPassportWeb {
         case expired
         case confirmed
         case verification
+        case busy
     }
 
     private let aid = "386088"
@@ -312,9 +313,9 @@ final class QishuiPassportWeb {
                 try? await Task.sleep(nanoseconds: 5_000_000_000)
                 return .waiting
             }
-            BeansLogger.shared.log("汽水轮询连续可恢复错误 \(code)，已重试 3 次", level: .warn)
+            BeansLogger.shared.log("汽水轮询连续可恢复错误 \(code)，已重试 3 次，改走原生 HTTP 通道", level: .warn)
             Self.transientFailures = 0
-            return .waiting
+            return .busy
         }
         Self.transientFailures = 0
         guard let json else { return .waiting }
