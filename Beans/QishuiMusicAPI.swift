@@ -436,7 +436,7 @@ final class QishuiMusicAPI {
         }
 
         // 2156「系统繁忙」多为确认瞬间的服务端抖动，重试几次再报错
-        let errorCode = Self.intValue((json["data"] as? [String: Any])?["error_code"])
+        let errorCode = Self.intValue(((json as? [String: Any])?["data"] as? [String: Any])?["error_code"])
         if errorCode == 2156, attempt < 2 {
             try? await Task.sleep(nanoseconds: 1_200_000_000)
             return try await pollQishuiQR(token: token, cookies: cookies, attempt: attempt + 1)
