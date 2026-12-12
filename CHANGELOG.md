@@ -1,5 +1,13 @@
 # Beans Music 更新日志
 
+## 1.6.12
+
+### 修复与调整
+
+- 汽水扫码状态按 passport 返回的字符串解析：`new / scanning / confirmed / expired / refused`（原来按数字判断会一直停在等待）。
+- 确认时若响应直接下发 `sessionid`，优先采用，不再依赖跳转链路。
+- 已实测：汽水二维码接口返回 `data:image/png;base64`，轮询首次返回 `status: "new"`。
+
 ## 1.6.11
 
 ### 修复与调整

@@ -302,31 +302,44 @@ final class QishuiMusicAPI {
         }
         guard let json = try? JSONSerialization.jsonObject(with: data) else { return .waiting }
 
-        let status = Self.intValue(Self.deepFind(json, keys: ["status", "qr_status", "state"]))
+        // 汽水 passport 的 status 是字符串：new / scanning / confirmed / expired / refused
+        let rawStatus = Self.deepFind(json, keys: ["status", "qr_status", "state"])
+        let state: String
+        if let text = rawStatus as? String {
+            state = text.lowercased()
+        } else {
+            state = String(Self.intValue(rawStatus))
+        }
         let redirect = Self.stringValue(Self.deepFind(json, keys: ["redirect_url", "redirect"]))
+        let inlineSession = Self.stringValue(Self.deepFind(json, keys: ["sessionid", "session_id"]))
 
-        if status == 4 { return .expired }
-        if status == 5 || (status == 3 && !redirect.isEmpty) {
+        if state.contains("expire") || state == "4" { return .expired }
+        if state.contains("refus") || state.contains("cancel") || state.contains("reject") {
+            return .error("已在手机上取消登录")
+        }
+        let confirmed = state.contains("confirm") || state.contains("success") || state == "ok" || state == "5"
+        if confirmed || (state.contains("scan") && !redirect.isEmpty && !inlineSession.isEmpty) {
             do {
-                let nickname = try await completeQishuiLogin(redirectURL: redirect)
+                let nickname = try await completeQishuiLogin(redirectURL: redirect, inlineSession: inlineSession)
                 return .success(nickname)
             } catch {
                 return .error(error.localizedDescription)
             }
         }
-        if status == 2 || status == 3 { return .scanned }
+        if state.contains("scan") || state == "2" || state == "3" { return .scanned }
         return .waiting
     }
 
     /// 汽水 passport 确认后，sessionid 已随 Set-Cookie 落到共享存储，直接收 qishui 域
-    private func completeQishuiLogin(redirectURL: String) async throws -> String {
+    private func completeQishuiLogin(redirectURL: String, inlineSession: String = "") async throws -> String {
         if let url = URL(string: redirectURL) {
             var request = URLRequest(url: url)
             request.setValue(browserUA, forHTTPHeaderField: "User-Agent")
             _ = try? await redirectSession.data(for: request)
         }
 
-        let harvested = Self.harvestPassportCookies()
+        var harvested = Self.harvestPassportCookies()
+        if !inlineSession.isEmpty { harvested["sessionid"] = inlineSession }
         guard !harvested.isEmpty else {
             throw QishuiError.message("汽水扫码已确认，但没取到 sessionid，请重试或改用粘贴 Cookie")
         }
