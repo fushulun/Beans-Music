@@ -55,6 +55,7 @@ final class QishuiMusicAPI {
 
     /// 歌单接口参数档位（风控对不同指纹敏感度不同）
     private enum PlaylistRequestMode: String, CaseIterable {
+        case signed = "签名"
         case qishuiDefault = "官方默认"
         case minimal = "精简"
         case full = "完整"
@@ -150,11 +151,27 @@ final class QishuiMusicAPI {
 
         var comps = URLComponents(string: apiBase + "/luna/pc/me")
         comps?.queryItems = pcQuery().map { URLQueryItem(name: $0.0, value: $0.1) }
-        guard let url = comps?.url else { return nil }
+        guard var url = comps?.url else { return nil }
 
         var request = URLRequest(url: url)
         request.httpMethod = "GET"
-        for (key, value) in pcHeaders(cookieHeader: cookieHeader) {
+        var headers = pcHeaders(cookieHeader: cookieHeader)
+        if let signature = await QishuiSigner.shared.sign(url: url.absoluteString, method: "GET",
+                                                          headers: headers,
+                                                          timestamp: Int64(Date().timeIntervalSince1970 * 1000)) {
+            headers["X-Helios"] = signature.helios
+            headers["X-Medusa"] = signature.medusa
+            var items = comps?.queryItems ?? []
+            if let msToken = signature.msToken, !msToken.isEmpty {
+                items.append(URLQueryItem(name: "msToken", value: msToken))
+            }
+            if let aBogus = signature.aBogus, !aBogus.isEmpty {
+                items.append(URLQueryItem(name: "a_bogus", value: aBogus))
+            }
+            comps?.queryItems = items
+            if let rebuilt = comps?.url { url = rebuilt; request.url = rebuilt }
+        }
+        for (key, value) in headers {
             request.setValue(value, forHTTPHeaderField: key)
         }
 
@@ -686,6 +703,11 @@ final class QishuiMusicAPI {
     private func fetchUserPlaylists(cookieHeader: String, mode: PlaylistRequestMode) async throws -> [Playlist] {
         var comps = URLComponents(string: apiBase + "/luna/pc/me/playlist")
         switch mode {
+        case .signed, .full:
+            var items = pcQuery().map { URLQueryItem(name: $0.0, value: $0.1) }
+            items.append(URLQueryItem(name: "cursor", value: ""))
+            items.append(URLQueryItem(name: "count", value: "50"))
+            comps?.queryItems = items
         case .qishuiDefault:
             comps?.queryItems = [
                 URLQueryItem(name: "aid", value: aid),
@@ -698,20 +720,38 @@ final class QishuiMusicAPI {
                 URLQueryItem(name: "iid", value: iid),
                 URLQueryItem(name: "version_code", value: "30020100"),
             ]
-        case .full:
-            comps?.queryItems = pcQuery().map { URLQueryItem(name: $0.0, value: $0.1) }
         }
-        guard let url = comps?.url else { throw QishuiError.message("汽水歌单地址构造失败") }
+        guard var url = comps?.url else { throw QishuiError.message("汽水歌单地址构造失败") }
 
         var request = URLRequest(url: url)
         request.httpMethod = "GET"
-        // 与 qishui-api 对齐：默认档只用官方 PC UA、不带签名头；其余档才带 X-Helios/X-Medusa
+        // 与 qishui-api 对齐：默认档只用官方 PC UA、不带签名头；其余档才带签名头
         var headers: [String: String] = [
             "User-Agent": mode == .qishuiDefault ? Self.pcUAOld : pcUA,
             "Accept": "application/json",
             "Content-Type": "application/json; charset=utf-8",
         ]
-        if mode != .qishuiDefault {
+        if mode == .signed {
+            // 走 SodaM 签名服务：逐请求生成 X-Helios / X-Medusa（失败则退化到静态头）
+            let ts = Int64(Date().timeIntervalSince1970 * 1000)
+            var signHeaders = headers
+            if !cookieHeader.isEmpty { signHeaders["Cookie"] = cookieHeader }
+            if let signature = await QishuiSigner.shared.sign(url: url.absoluteString, method: "GET",
+                                                              headers: signHeaders, timestamp: ts) {
+                headers["X-Helios"] = signature.helios
+                headers["X-Medusa"] = signature.medusa
+                if let msToken = signature.msToken, !msToken.isEmpty {
+                    comps?.queryItems?.append(URLQueryItem(name: "msToken", value: msToken))
+                }
+                if let aBogus = signature.aBogus, !aBogus.isEmpty {
+                    comps?.queryItems?.append(URLQueryItem(name: "a_bogus", value: aBogus))
+                }
+                if let rebuilt = comps?.url { url = rebuilt }
+            } else {
+                headers["X-Helios"] = Self.xHelios
+                headers["X-Medusa"] = Self.xMedusa
+            }
+        } else if mode != .qishuiDefault {
             headers["X-Helios"] = Self.xHelios
             headers["X-Medusa"] = Self.xMedusa
         }
@@ -915,21 +955,45 @@ final class QishuiMusicAPI {
         comps?.queryItems = items
         guard let url = comps?.url else { return nil }
 
-        var request = URLRequest(url: url)
-        request.httpMethod = "POST"
-        var headers = pcHeaders(cookieHeader: QishuiMusicAuth.shared.cookieHeader)
-        headers["X-Helios"] = Self.xHelios
-        headers["X-Medusa"] = Self.xMedusa
-        for (key, value) in headers {
-            request.setValue(value, forHTTPHeaderField: key)
-        }
         let body: [String: Any] = [
             "track_id": String(trackID),
             "media_type": "track",
             "queue_type": "",
             "scene_name": "search",
         ]
-        request.httpBody = try? JSONSerialization.data(withJSONObject: body)
+        let bodyData = try? JSONSerialization.data(withJSONObject: body)
+        let bodyString = bodyData.map { String(decoding: $0, as: UTF8.self) } ?? ""
+
+        var request = URLRequest(url: url)
+        request.httpMethod = "POST"
+        var headers = pcHeaders(cookieHeader: QishuiMusicAuth.shared.cookieHeader)
+        // 优先走签名服务：track_v2 没有有效签名时一律 1000006
+        if let signature = await QishuiSigner.shared.sign(url: url.absoluteString, method: "POST",
+                                                          body: bodyString, headers: headers,
+                                                          timestamp: Int64(Date().timeIntervalSince1970 * 1000)) {
+            headers["X-Helios"] = signature.helios
+            headers["X-Medusa"] = signature.medusa
+            var items = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems ?? []
+            if let msToken = signature.msToken, !msToken.isEmpty {
+                items.append(URLQueryItem(name: "msToken", value: msToken))
+            }
+            if let aBogus = signature.aBogus, !aBogus.isEmpty {
+                items.append(URLQueryItem(name: "a_bogus", value: aBogus))
+            }
+            var comps = URLComponents(url: url, resolvingAgainstBaseURL: false)
+            comps?.queryItems = items
+            if let rebuilt = comps?.url { request.url = rebuilt }
+        } else {
+            headers["X-Helios"] = Self.xHelios
+            headers["X-Medusa"] = Self.xMedusa
+        }
+        if let bodyData {
+            headers["X-SS-STUB"] = Data(bodyString.utf8).md5Hex().uppercased()
+        }
+        for (key, value) in headers {
+            request.setValue(value, forHTTPHeaderField: key)
+        }
+        request.httpBody = bodyData
 
         guard let (data, response) = try? await session.data(for: request),
               let http = response as? HTTPURLResponse,

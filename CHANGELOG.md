@@ -1,5 +1,13 @@
 # Beans Music 更新日志
 
+## 1.6.26
+
+### 新增与优化
+
+- 接入汽水逐请求签名（SodaM 公开默认签名服务）：`/luna/pc/me`、`/luna/pc/me/playlist`、`/luna/pc/track_v2` 优先使用签名后的 `X-Helios` / `X-Medusa`，失败自动退回静态头。
+- `track_v2` 的 POST 补上 `X-SS-STUB`（md5 大写的请求体摘要），并支持把签名服务返回的 `msToken` / `a_bogus` 追加到查询串。
+- 歌单请求参数档位新增「签名」档并置于首位，登录校验也走签名请求，减少误判「Cookie 失效」。
+
 ## 1.6.25
 
 ### 新增与优化
