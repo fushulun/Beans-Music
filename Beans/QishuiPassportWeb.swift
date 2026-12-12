@@ -292,13 +292,26 @@ final class QishuiPassportWeb {
             "is_new_login=1",
             "next=https://api.qishui.com",
         ].joined(separator: "&")
-        let response = try await send(path: "/passport/web/check_qrconnect/", query: query, method: "POST", body: body)
-        guard let json = try? JSONSerialization.jsonObject(with: Data(response.text.utf8)) as? [String: Any] else {
-            return .waiting
+        var response = try await send(path: "/passport/web/check_qrconnect/", query: query, method: "POST", body: body)
+        func decode(_ text: String) -> [String: Any]? {
+            (try? JSONSerialization.jsonObject(with: Data(text.utf8))) as? [String: Any]
         }
+        var json = decode(response.text)
+        let firstStatus = Self.string((json?["data"] as? [String: Any])?["status"])
+        let firstMessage = Self.string(json?["message"]).lowercased()
+        if json == nil || (firstStatus.isEmpty && firstMessage == "error") {
+            // 官方两套参数（is_frontier）在不同风控分支行为不同，失败时换另一套再问一次
+            try? await Task.sleep(nanoseconds: 800_000_000)
+            let altBody = body.replacingOccurrences(of: "is_frontier=false", with: "is_frontier=true")
+            response = try await send(path: "/passport/web/check_qrconnect/", query: query, method: "POST", body: altBody)
+            json = decode(response.text)
+            BeansLogger.shared.log("汽水轮询重试（is_frontier=true）", level: .info)
+        }
+        guard let json else { return .waiting }
         let raw = Self.string((json["data"] as? [String: Any])?["status"]).lowercased()
         let message = Self.string(json["message"])
-        Self.logStatus(raw, message: message)
+        let errorCode = (json["data"] as? [String: Any])?["error_code"] as? NSNumber
+        Self.logStatus(raw, message: message, errorCode: errorCode?.intValue ?? 0, rawText: response.text)
         switch raw {
         case "new", "", "1": return .waiting
         case "scanned", "scan", "2": return .scanned
@@ -372,10 +385,11 @@ final class QishuiPassportWeb {
     }
 
     private static var lastLoggedStatus = ""
-    private static func logStatus(_ status: String, message: String) {
-        guard status != lastLoggedStatus else { return }
-        lastLoggedStatus = status
-        BeansLogger.shared.log("汽水扫码状态：\(status.isEmpty ? "new" : status)", level: .info)
-        BeansLogger.shared.log("汽水扫码原始返回：status=\(status.isEmpty ? "(空)" : status) message=\(message.isEmpty ? "(空)" : message)", level: .debug)
+    private static func logStatus(_ status: String, message: String, errorCode: Int = 0, rawText: String = "") {
+        let key = status + "#" + String(errorCode)
+        guard key != lastLoggedStatus else { return }
+        lastLoggedStatus = key
+        BeansLogger.shared.log("汽水扫码状态：\(status.isEmpty ? "new" : status) error_code=\(errorCode)", level: .info)
+        BeansLogger.shared.log("汽水扫码原始返回：\(rawText.prefix(180))", level: .debug)
     }
 }
