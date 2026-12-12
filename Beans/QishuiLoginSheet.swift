@@ -68,7 +68,7 @@ struct QishuiLoginSheet: View {
     }
 }
 
-// MARK: - 网页登录（应用内打开汽水 PC 登录页 bff-pc.qishui.com，登录后读取 Cookie）
+// MARK: - 网页登录（应用内打开抖音网页版，登录后读取 passport Cookie）
 
 struct QishuiWebLoginPanel: View {
     @EnvironmentObject private var theme: ThemeStore
@@ -80,7 +80,7 @@ struct QishuiWebLoginPanel: View {
     var body: some View {
         let _ = theme.accent
         VStack(spacing: 10) {
-            Text("在下方汽水登录页完成登录（抖音扫码或手机号都行），然后点「同步登录状态」。这条路拿到的是汽水自己的会话，歌单同步最稳。")
+            Text("这里只登录抖音账号（能显示昵称、播放试听）。汽水歌单接口需要汽水客户端会话，同步失败时请用「粘贴 Cookie」导入汽水会话。")
                 .font(BeansFont.appFont(12))
                 .foregroundStyle(Color.beansComment)
                 .multilineTextAlignment(.center)
@@ -190,7 +190,7 @@ struct QishuiQRLoginPanel: View {
 
             statusView
 
-            Text("优先走汽水 PC 通道（aid 386088）生成二维码，请用抖音 App 扫码确认。这条通道拿到的 sessionid 才能同步汽水歌单；失败时回退抖音网页通道。")
+            Text("汽水这套二维码是「设备验证」用途（uc_sdk=scan-auth），不是登录鉴权，扫了通常不会产生登录态。想同步歌单请用「粘贴 Cookie」导入汽水客户端会话。")
                 .font(BeansFont.appFont(11))
                 .foregroundStyle(Color.beansComment)
                 .multilineTextAlignment(.center)
@@ -342,7 +342,7 @@ struct QishuiCookieImportPanel: View {
     var body: some View {
         let _ = theme.accent
         VStack(spacing: 12) {
-            Text("电脑浏览器打开 https://bff-pc.qishui.com/ucenter_web/app/sdk-next 登录后，按 F12 → Network → 刷新页面 → 点任意请求，复制 Request Headers 里的整段 Cookie 粘贴到下方")
+            Text("在汽水音乐 PC 客户端（或安卓 App 抓包）里登录后，复制请求头里的整段 Cookie（含 sessionid）粘贴到下方。这是目前唯一能拿到汽水会话的方式。")
                 .font(BeansFont.appFont(12))
                 .foregroundStyle(Color.beansComment)
                 .multilineTextAlignment(.center)
@@ -415,7 +415,7 @@ struct QishuiWebView: UIViewRepresentable {
         webView.navigationDelegate = context.coordinator
         webView.allowsBackForwardNavigationGestures = true
         webView.customUserAgent = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
-        if let url = URL(string: "https://bff-pc.qishui.com/ucenter_web/app/sdk-next") {
+        if let url = URL(string: "https://www.douyin.com/") {
             webView.load(URLRequest(url: url))
         }
         return webView

@@ -1,5 +1,13 @@
 # Beans Music 更新日志
 
+## 1.6.19
+
+### 修复与调整
+
+- 修复网页登录 404：`bff-pc.qishui.com/ucenter_web/app/sdk-next` 必须带 token，本身是「设备验证」页（`uc_sdk=scan-auth`），不是登录页。网页入口恢复为抖音登录。
+- 界面文案澄清：扫码通道是 scan-auth 验证用途；要同步汽水歌单请用「粘贴 Cookie」导入汽水客户端会话。
+- 粘贴 Cookie 指引改为「汽水音乐 PC 客户端 / 安卓抓包」导出的 Cookie。
+
 ## 1.6.18
 
 ### 修复与调整
