@@ -1,5 +1,12 @@
 # Beans Music 更新日志
 
+## 1.6.14
+
+### 修复与调整
+
+- 同名 Cookie 冲突：`qishui.com` 域优先，避免抖音网页的旧 `sessionid` 覆盖汽水会话（日志里 `cookie=full` 直接「登录失效」就是这个原因）。
+- 歌单同步的 Cookie 阶梯仍保留，最小化 `sessionid` 优先重试。
+
 ## 1.6.13
 
 ### 修复与调整

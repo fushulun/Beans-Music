@@ -977,14 +977,18 @@ final class QishuiMusicAPI {
 
     /// 只收抖音 / 汽水域的 Cookie，避免污染网易云、QQ 音乐那边还留在共享存储里的会话。
     private static func harvestPassportCookies(includeDouyin: Bool = true) -> [String: String] {
-        var dict: [String: String] = [:]
+        // 同名 Cookie 可能同时存在于 douyin.com 与 qishui.com，qishui 域优先，
+        // 否则会把抖音网页的旧 sessionid 带进汽水接口，直接变成「登录失效」。
+        var best: [String: (value: String, isQishui: Bool)] = [:]
         for cookie in HTTPCookieStorage.shared.cookies ?? [] {
             let domain = cookie.domain.lowercased()
-            guard domain.contains("qishui.com") || (includeDouyin && domain.contains("douyin.com")) else { continue }
+            let isQishui = domain.contains("qishui.com")
+            guard isQishui || (includeDouyin && domain.contains("douyin.com")) else { continue }
             guard !cookie.name.isEmpty, !cookie.value.isEmpty else { continue }
-            dict[cookie.name] = cookie.value
+            if let previous = best[cookie.name], previous.isQishui, !isQishui { continue }
+            best[cookie.name] = (cookie.value, isQishui)
         }
-        return dict
+        return best.mapValues { $0.value }
     }
 
     private static func clearPassportCookies() {
