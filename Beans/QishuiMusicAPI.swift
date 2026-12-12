@@ -517,8 +517,8 @@ final class QishuiMusicAPI {
     /// 支持短链：请求一次跟随跳转，从最终 URL / 页面里抽 playlist_id
     func resolvePlaylistID(from text: String) async -> Int? {
         if let id = Self.playlistID(from: text) { return id }
-        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard let url = URL(string: trimmed),
+        guard let urlString = Self.extractURLString(from: text),
+              let url = URL(string: urlString),
               let scheme = url.scheme?.lowercased(),
               scheme == "http" || scheme == "https" else { return nil }
 
@@ -541,6 +541,24 @@ final class QishuiMusicAPI {
                let rawID = Self.int64Value(info["id"]), rawID > 0 {
                 return Int(rawID)
             }
+        }
+        return nil
+    }
+
+    /// 从「歌单｜我喜欢的音乐 https://qishui.douyin.com/s/xxx/ @汽水音乐」这类分享文案里抠出链接
+    static func extractURLString(from text: String) -> String? {
+        if let range = text.range(of: "https://", options: .caseInsensitive)
+            ?? text.range(of: "http://", options: .caseInsensitive) {
+            let rest = text[range.lowerBound...]
+            let urlPart = rest.prefix { !$0.isWhitespace }
+            let cleaned = urlPart.trimmingCharacters(in: CharacterSet(charactersIn: "，。；、）)】》>\"'"))
+            return cleaned.isEmpty ? nil : String(cleaned)
+        }
+        if let range = text.range(of: "qishui.douyin.com/s/") {
+            let rest = text[range.lowerBound...]
+            let urlPart = rest.prefix { !$0.isWhitespace }
+            let cleaned = urlPart.trimmingCharacters(in: CharacterSet(charactersIn: "，。；、）)】》>\"'"))
+            return cleaned.isEmpty ? nil : "https://" + cleaned
         }
         return nil
     }
@@ -595,6 +613,19 @@ final class QishuiMusicAPI {
             trackCount: Self.intValue(info["count_tracks"]),
             source: .qishui
         )
+    }
+
+    /// 分享页里的曲目：私密歌单（如「我喜欢的音乐」）PC 详情接口拿不到时用它兜底
+    func sharePlaylistSongs(playlistID: Int) async -> [Song] {
+        guard let page = try? await sharePlaylistPage(playlistID: playlistID) else { return [] }
+        let medias = page["medias"] as? [[String: Any]] ?? []
+        var songs: [Song] = []
+        var seen = Set<Int>()
+        for media in medias {
+            guard let track = Self.trackDict(from: media), let song = Self.song(from: track) else { continue }
+            if seen.insert(song.id).inserted { songs.append(song) }
+        }
+        return songs
     }
 
     private func sharePlaylistPage(playlistID: Int) async throws -> [String: Any]? {

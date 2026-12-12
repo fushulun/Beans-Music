@@ -190,7 +190,11 @@ struct PlaylistView: View {
             if playlist.source == .kugou {
                 tracks = try await KugouMusicAPI.shared.playlistSongs(listID: playlist.id)
             } else if playlist.source == .qishui {
-                tracks = try await QishuiMusicAPI.shared.playlistSongs(playlistID: playlist.id)
+                var list = (try? await QishuiMusicAPI.shared.playlistSongs(playlistID: playlist.id)) ?? []
+                if list.isEmpty {
+                    list = await QishuiMusicAPI.shared.sharePlaylistSongs(playlistID: playlist.id)
+                }
+                tracks = list
             } else if playlist.source == .qq {
                 tracks = try await QQMusicAPI.shared.playlistSongs(listID: playlist.id)
                 // 云端收藏接口临时被风控或返回空时，至少展示已同步到本机的 QQ 收藏，
