@@ -176,6 +176,7 @@ struct QishuiQRLoginPanel: View {
     @State private var qr: QishuiMusicAPI.QRLogin?
     @State private var status: QRStatus = .loading
     @State private var timer: Timer?
+    @State private var showVerification = false
     let onSuccess: () -> Void
 
     var body: some View {
@@ -190,7 +191,7 @@ struct QishuiQRLoginPanel: View {
 
             statusView
 
-            Text("汽水这套二维码是「设备验证」用途（uc_sdk=scan-auth），不是登录鉴权，扫了通常不会产生登录态。想同步歌单请用「粘贴 Cookie」导入汽水客户端会话。")
+            Text("扫码登录已改为官方 scan_login 路由。若提示「需要安全验证」，点验证按钮在官方页面完成一次即可；仍不行就用「粘贴 Cookie」导入汽水客户端会话。")
                 .font(BeansFont.appFont(11))
                 .foregroundStyle(Color.beansComment)
                 .multilineTextAlignment(.center)
@@ -200,6 +201,13 @@ struct QishuiQRLoginPanel: View {
         }
         .onAppear { startLogin() }
         .onDisappear { timer?.invalidate() }
+        .sheet(isPresented: $showVerification) {
+            if let url = QishuiPassportWeb.pendingVerificationURL {
+                QishuiVerificationSheet(url: url) {
+                    startLogin()
+                }
+            }
+        }
     }
 
     @ViewBuilder
@@ -227,6 +235,11 @@ struct QishuiQRLoginPanel: View {
                         .font(BeansFont.appFont(13))
                     GlassButton(title: "刷新", systemName: "arrow.clockwise", prominent: true) {
                         startLogin()
+                    }
+                    if QishuiPassportWeb.pendingVerificationURL != nil {
+                        GlassButton(title: "去安全验证", systemName: "lock.shield", prominent: false) {
+                            showVerification = true
+                        }
                     }
                 }
                 .foregroundStyle(Color.beansLabel)

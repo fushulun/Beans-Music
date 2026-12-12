@@ -28,6 +28,11 @@ final class QishuiPassportWeb {
         case busy
     }
 
+    /// 需要安全验证时，把官方验证页地址交给 UI 用可见 WebView 打开
+    static var pendingVerificationURL: URL?
+    /// get_qrcode 返回的 scan-auth 页面（设备验证），登录被 2156 卡住时用它
+    static var scanAuthURL: URL?
+
     private let aid = "386088"
     private var webView: WKWebView?
     private var prepared = false
@@ -279,6 +284,7 @@ final class QishuiPassportWeb {
         // 服务端下发的 qrcode 图其实是 uc_sdk=scan-auth 的“设备验证”二维码，扫了只会触发安全验证；
         // 登录必须用 qrcode_index_url 里的 token 走官方 scan_login 路由，并自己渲染二维码。
         let indexURL = Self.string(payload["qrcode_index_url"])
+        Self.scanAuthURL = URL(string: indexURL)
         let scanToken = URLComponents(string: indexURL)?
             .queryItems?.first(where: { $0.name == "token" })?.value ?? token
         let scanURL = Self.scanLoginURL(token: scanToken)
@@ -313,6 +319,15 @@ final class QishuiPassportWeb {
         if code == 2046 {
             let payload = String(decoding: (try? JSONSerialization.data(withJSONObject: json ?? [:])) ?? Data(), as: UTF8.self)
             BeansLogger.shared.log("汽水安全验证 2046 载荷：\(payload.prefix(600))", level: .warn)
+            let data = json?["data"] as? [String: Any] ?? [:]
+            for key in ["verify_center_url", "verify_url", "verify_web_url", "redirect_url", "url", "desc_url"] {
+                if let text = Self.string(data[key]), text.hasPrefix("http"), let url = URL(string: text) {
+                    Self.pendingVerificationURL = url
+                    BeansLogger.shared.log("汽水验证页：\(text.prefix(120))", level: .info)
+                    break
+                }
+            }
+            if Self.pendingVerificationURL == nil { Self.pendingVerificationURL = Self.scanAuthURL }
             return .verification
         }
         // 照 Coda：7 / 1049 / 2156 视为可恢复抖动，最多重试 3 次、每次退避 5 秒
