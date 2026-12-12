@@ -1,5 +1,12 @@
 # Beans Music 更新日志
 
+## 1.6.39
+
+### 修复
+
+- 轮询参数与 Coda `pollQRCode` 完全对齐：query 不再带 `iid`，form 固定 `is_frontier=true`，取码 query 同样去掉 `iid`。
+- `error_code` 为 7 / 1049 / 2156 时按可恢复抖动处理：最多 3 次、每次退避 5 秒，不再立刻判失败。
+
 ## 1.6.38
 
 ### 修复

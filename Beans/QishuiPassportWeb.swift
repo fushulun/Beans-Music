@@ -259,7 +259,6 @@ final class QishuiPassportWeb {
             "passport_jssdk_type": "normal",
             "is_from_ttaccountsdk": "1",
             "aid": aid,
-            "iid": Self.installID(),
             "next": "https://api.qishui.com",
             "need_logo": "false",
             "need_short_url": "false",
@@ -277,17 +276,17 @@ final class QishuiPassportWeb {
     }
 
     func poll(token: String) async throws -> Status {
+        // 照 Coda：轮询 query 不含 iid，form 固定 is_frontier=true
         let query: [String: String] = [
             "passport_jssdk_version": "2.4.13",
             "passport_jssdk_type": "normal",
             "is_from_ttaccountsdk": "1",
             "aid": aid,
-            "iid": Self.installID(),
         ]
         let body = [
             "need_logo=false",
             "need_short_url=false",
-            "is_frontier=false",
+            "is_frontier=true",
             "token=\(token)",
             "is_new_login=1",
             "next=https://api.qishui.com",
@@ -298,17 +297,19 @@ final class QishuiPassportWeb {
         }
         var json = decode(response.text)
         var code = ((json?["data"] as? [String: Any])?["error_code"] as? NSNumber)?.intValue ?? 0
-        // 2156「系统繁忙」多为确认瞬间的抖动/限流：放慢节奏，同参数重试一次，不再左右横跳
-        if code == 2156 {
-            try? await Task.sleep(nanoseconds: 4_000_000_000)
-            response = try await send(path: "/passport/web/check_qrconnect/", query: query, method: "POST", body: body)
-            json = decode(response.text)
-            code = ((json?["data"] as? [String: Any])?["error_code"] as? NSNumber)?.intValue ?? 0
-            if code == 2156 {
-                BeansLogger.shared.log("汽水轮询繁忙（2156），等待下一轮", level: .debug)
+        // 照 Coda：7 / 1049 / 2156 视为可恢复抖动，最多重试 3 次、每次退避 5 秒
+        if [7, 1049, 2156].contains(code) {
+            if Self.transientFailures < 3 {
+                Self.transientFailures += 1
+                BeansLogger.shared.log("汽水轮询可恢复错误 \(code)，第 \(Self.transientFailures) 次退避 5 秒", level: .info)
+                try? await Task.sleep(nanoseconds: 5_000_000_000)
                 return .waiting
             }
+            BeansLogger.shared.log("汽水轮询连续可恢复错误 \(code)，已重试 3 次", level: .warn)
+            Self.transientFailures = 0
+            return .waiting
         }
+        Self.transientFailures = 0
         guard let json else { return .waiting }
         let raw = Self.string((json["data"] as? [String: Any])?["status"]).lowercased()
         let message = Self.string(json["message"])
@@ -386,6 +387,7 @@ final class QishuiPassportWeb {
         }
     }
 
+    private static var transientFailures = 0
     private static var lastLoggedStatus = ""
     private static func logStatus(_ status: String, message: String, errorCode: Int = 0, rawText: String = "") {
         let key = status + "#" + String(errorCode)
