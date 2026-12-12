@@ -232,11 +232,12 @@ final class QishuiAudioDecryptor {
         guard createStatus == kCCSuccess, let cryptor else { return nil }
         defer { CCCryptorRelease(cryptor) }
 
-        var output = [UInt8](repeating: 0, count: input.count + kCCBlockSizeAES128)
+        let capacity = input.count + kCCBlockSizeAES128
+        var output = [UInt8](repeating: 0, count: capacity)
         var moved = 0
         let updateStatus = input.withUnsafeBytes { inPtr in
             output.withUnsafeMutableBytes { outPtr in
-                CCCryptorUpdate(cryptor, inPtr.baseAddress, input.count, outPtr.baseAddress, output.count, &moved)
+                CCCryptorUpdate(cryptor, inPtr.baseAddress, input.count, outPtr.baseAddress, capacity, &moved)
             }
         }
         guard updateStatus == kCCSuccess, moved == input.count else { return nil }
