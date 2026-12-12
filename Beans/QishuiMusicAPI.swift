@@ -56,6 +56,7 @@ final class QishuiMusicAPI {
 
     /// 歌单接口参数档位（风控对不同指纹敏感度不同）
     private enum PlaylistRequestMode: String, CaseIterable {
+        case plain = "客户端直连"
         case signed = "签名"
         case qishuiDefault = "官方默认"
         case minimal = "精简"
@@ -66,7 +67,7 @@ final class QishuiMusicAPI {
     private let passportBase = "https://sso.douyin.com"
     private let nextPage = "https://www.douyin.com/"
     /// PC 端 App 的 UA，汽水接口按它分发数据格式
-    private let pcUA = "LunaPC/3.4.0(388267242)"
+    private let pcUA = "LunaPC/3.9.0(573639681)"
     private let browserUA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
     private let aid = "386088"
 
@@ -95,34 +96,42 @@ final class QishuiMusicAPI {
 
     private var deviceID: String {
         if let saved = UserDefaults.standard.string(forKey: deviceKey), !saved.isEmpty { return saved }
-        let fresh = String(Int64.random(in: 1_000_000_000_000_000_000...9_000_000_000_000_000_000))
+        // 与抓包的真实客户端保持同一设备指纹，避免会话绑定不一致
+        let fresh = "2847055794463577"
         UserDefaults.standard.set(fresh, forKey: deviceKey)
         return fresh
     }
 
     private var iid: String {
         if let saved = UserDefaults.standard.string(forKey: iidKey), !saved.isEmpty { return saved }
-        let fresh = String(Int64.random(in: 1_000_000_000_000_000_000...9_000_000_000_000_000_000))
+        let fresh = "2847055794467673"
         UserDefaults.standard.set(fresh, forKey: iidKey)
         return fresh
     }
 
     private func pcQuery() -> [(String, String)] {
+        // 与真实 Windows 客户端 3.9.0 抓包一致；只读接口不需要任何签名头
         [
             ("aid", aid),
             ("app_name", "luna_pc"),
-            ("device_platform", "windows"),
-            ("device_type", "Windows"),
-            ("version_name", "3.4.0"),
-            ("version_code", "30040000"),
-            ("build_mode", "master"),
-            ("channel", "official"),
             ("region", "cn"),
             ("geo_region", "cn"),
             ("os_region", "cn"),
-            ("tz_name", "Asia/Shanghai"),
+            ("sim_region", ""),
             ("device_id", deviceID),
+            ("cdid", ""),
             ("iid", iid),
+            ("version_name", "3.9.0"),
+            ("version_code", "30090000"),
+            ("channel", "official"),
+            ("build_mode", "master"),
+            ("network_carrier", ""),
+            ("ac", "wifi"),
+            ("tz_name", "Asia/Shanghai"),
+            ("resolution", ""),
+            ("device_platform", "windows"),
+            ("device_type", "Windows"),
+            ("os_version", "Windows 10 Pro"),
             ("fp", deviceID),
         ]
     }
@@ -156,33 +165,32 @@ final class QishuiMusicAPI {
 
         var request = URLRequest(url: url)
         request.httpMethod = "GET"
-        var headers = pcHeaders(cookieHeader: cookieHeader)
-        if let signature = await QishuiSigner.shared.sign(url: url.absoluteString, method: "GET",
-                                                          headers: headers,
-                                                          timestamp: Int64(Date().timeIntervalSince1970 * 1000)) {
-            headers["X-Helios"] = signature.helios
-            headers["X-Medusa"] = signature.medusa
-            var items = comps?.queryItems ?? []
-            if let msToken = signature.msToken, !msToken.isEmpty {
-                items.append(URLQueryItem(name: "msToken", value: msToken))
-            }
-            if let aBogus = signature.aBogus, !aBogus.isEmpty {
-                items.append(URLQueryItem(name: "a_bogus", value: aBogus))
-            }
-            comps?.queryItems = items
-            if let rebuilt = comps?.url { url = rebuilt; request.url = rebuilt }
-        }
+        let headers = pcHeaders(cookieHeader: cookieHeader)
         for (key, value) in headers {
             request.setValue(value, forHTTPHeaderField: key)
         }
 
+        // 先按真实客户端直连（不带任何签名），失败再尝试签名
+        if let profile = await Self.profile(from: request) { return profile }
+        if let signature = await QishuiSigner.shared.sign(url: url.absoluteString, method: "GET",
+                                                          headers: headers,
+                                                          timestamp: Int64(Date().timeIntervalSince1970 * 1000)) {
+            var signedRequest = request
+            var signedHeaders = headers
+            signedHeaders["X-Helios"] = signature.helios
+            signedHeaders["X-Medusa"] = signature.medusa
+            for (key, value) in signedHeaders { signedRequest.setValue(value, forHTTPHeaderField: key) }
+            if let profile = await Self.profile(from: signedRequest) { return profile }
+        }
+        return nil
+    }
+
+    private static func profile(from request: URLRequest) async -> QishuiUserProfile? {
         do {
-            let (data, response) = try await session.data(for: request)
-            guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode) else {
-                return nil
-            }
+            let (data, response) = try await QishuiMusicAPI.shared.session.data(for: request)
+            guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode) else { return nil }
             guard let json = try? JSONSerialization.jsonObject(with: data) else { return nil }
-            return Self.parseProfile(json, fallbackCookies: cookies)
+            return parseProfile(json, fallbackCookies: [:])
         } catch {
             return nil
         }
@@ -641,7 +649,7 @@ final class QishuiMusicAPI {
     private func fetchUserPlaylists(cookieHeader: String, mode: PlaylistRequestMode) async throws -> [Playlist] {
         var comps = URLComponents(string: apiBase + "/luna/pc/me/playlist")
         switch mode {
-        case .signed, .full:
+        case .plain, .signed, .full:
             var items = pcQuery().map { URLQueryItem(name: $0.0, value: $0.1) }
             items.append(URLQueryItem(name: "cursor", value: ""))
             items.append(URLQueryItem(name: "count", value: "50"))
@@ -689,7 +697,7 @@ final class QishuiMusicAPI {
                 headers["X-Helios"] = Self.xHelios
                 headers["X-Medusa"] = Self.xMedusa
             }
-        } else if mode != .qishuiDefault {
+        } else if mode != .qishuiDefault && mode != .plain {
             headers["X-Helios"] = Self.xHelios
             headers["X-Medusa"] = Self.xMedusa
         }

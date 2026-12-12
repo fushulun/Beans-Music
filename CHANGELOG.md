@@ -1,5 +1,13 @@
 # Beans Music 更新日志
 
+## 1.6.44
+
+### 修复（对齐真实客户端）
+
+- 汽水 PC 参数改为真实 Windows 客户端 3.9.0 抓包值：`version_name=3.9.0`、`version_code=30090000`、`UA LunaPC/3.9.0(573639681)`、`os_version=Windows 10 Pro`，并带上 `cdid/sim_region/ac/resolution` 等完整字段。
+- 设备指纹固定为抓包客户端的 `device_id` / `iid`，避免会话与设备不匹配。
+- 歌单/资料请求新增「客户端直连」档（不带 `X-Helios/X-Medusa`）：实测只读接口只需 Cookie + 上述参数，签名反而会导致 1000006；签名档保留为兜底。
+
 ## 1.6.43
 
 ### 修复（关键）
