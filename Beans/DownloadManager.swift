@@ -83,6 +83,13 @@ final class DownloadManager {
             level: .info
         )
 
+        // 汽水 VIP 曲目是加密 m4a：先解密到缓存，再直接落盘，不走 URLSession 下载
+        if song.source == .qishui,
+           let local = await QishuiMusicAPI.shared.decryptedLocalFile(trackID: song.id),
+           let result = localDownloadResult(from: local, song: song, quality: quality) {
+            return .success(result)
+        }
+
         for (index, current) in chain.enumerated() {
             // 1) 解析播放地址（与播放共用同一套接口，仅指定当前下载音质）
             guard let resolved = await resolveURL(song: song, quality: current) else {
@@ -155,6 +162,32 @@ final class DownloadManager {
         return .failure(lastError)
     }
 
+    /// 汽水解密文件已经在本机，直接复制到分享临时目录
+    private func localDownloadResult(from local: URL, song: Song, quality: DownloadQuality) -> DownloadResult? {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("BeansShare", isDirectory: true)
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let safeName = "\(song.name) - \(song.artists)"
+            .replacingOccurrences(of: "/", with: "-")
+            .replacingOccurrences(of: ":", with: "-")
+        let dest = dir.appendingPathComponent("\(safeName).m4a")
+        try? FileManager.default.removeItem(at: dest)
+        do {
+            try FileManager.default.copyItem(at: local, to: dest)
+        } catch {
+            BeansLogger.shared.log("汽水解密文件复制失败：\(error.localizedDescription)", level: .error)
+            return nil
+        }
+        BeansLogger.shared.log("下载成功（汽水解密整曲）：\(song.name)", level: .info)
+        return DownloadResult(
+            url: dest,
+            requestedQuality: quality,
+            actualQuality: .kb320,
+            downgraded: false,
+            sourceName: "汽水解密"
+        )
+    }
+
     private func resolveURL(song: Song, quality: DownloadQuality) async -> ResolvedDownloadURL? {
         // 下载优先复用已配置的第三方音源，避免播放能用第三方而下载仍走官方地址。
         let thirdPartyID = song.source == .netease ? song.id : 0
@@ -197,9 +230,8 @@ final class DownloadManager {
                   let url = URL(string: urlString) else { return nil }
             return ResolvedDownloadURL(url: url, actualQuality: quality, sourceName: nil)
         } else if song.source == .qishui {
-            guard let urlString = try? await QishuiMusicAPI.shared.trackPlaybackURL(trackID: song.id),
-                  let url = URL(string: urlString) else { return nil }
-            return ResolvedDownloadURL(url: url, actualQuality: quality, sourceName: nil)
+            // 汽水必须先解密；拿不到解密文件就判失败，避免存下加密音频
+            return nil
         } else {
             let urls = try? await NetEaseAPI.shared.songURLs(ids: [song.id], level: quality.neteaseLevel)
             guard let urlString = urls?[song.id], let url = URL(string: urlString) else { return nil }

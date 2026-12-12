@@ -363,6 +363,112 @@ final class QishuiMusicAPI {
         return playURL
     }
 
+    /// 加密整曲信息：URL + play_auth（spade 混淆串）
+    struct EncryptedStream {
+        let url: URL
+        let playAuth: String
+    }
+
+    /// 播放用地址：优先解密整曲（VIP 可用时），否则回退分享页直链（免费 / 试听）。
+    func playableURL(trackID: Int) async -> URL? {
+        if let cached = QishuiAudioDecryptor.shared.cachedFile(trackID: trackID) { return cached }
+        if let stream = await encryptedStream(trackID: trackID), !stream.playAuth.isEmpty,
+           let local = try? await QishuiAudioDecryptor.shared.localFile(
+               trackID: trackID,
+               remoteURL: stream.url,
+               playAuth: stream.playAuth
+           ) {
+            return local
+        }
+        if let raw = try? await trackPlaybackURL(trackID: trackID), let url = URL(string: raw) {
+            return url
+        }
+        return nil
+    }
+
+    /// 下载用：只返回解密后的本地文件，拿不到就 nil（让下载链路回退）。
+    func decryptedLocalFile(trackID: Int) async -> URL? {
+        if let cached = QishuiAudioDecryptor.shared.cachedFile(trackID: trackID) { return cached }
+        guard let stream = await encryptedStream(trackID: trackID), !stream.playAuth.isEmpty else { return nil }
+        return try? await QishuiAudioDecryptor.shared.localFile(
+            trackID: trackID,
+            remoteURL: stream.url,
+            playAuth: stream.playAuth
+        )
+    }
+
+    /// 请求 PC 端 track_v2，解析 url_player_info → PlayInfoList，拿加密音频地址与 PlayAuth。
+    /// 该接口需要登录 Cookie + X-Helios / X-Medusa；拿不到就返回 nil，播放走试听直链。
+    func encryptedStream(trackID: Int) async -> EncryptedStream? {
+        var comps = URLComponents(string: apiBase + "/luna/pc/track_v2")
+        var items = pcQuery().map { URLQueryItem(name: $0.0, value: $0.1) }
+        items.append(URLQueryItem(name: "track_id", value: String(trackID)))
+        items.append(URLQueryItem(name: "media_type", value: "track"))
+        items.append(URLQueryItem(name: "queue_type", value: ""))
+        comps?.queryItems = items
+        guard let url = comps?.url else { return nil }
+
+        var request = URLRequest(url: url)
+        request.httpMethod = "POST"
+        var headers = pcHeaders(cookieHeader: QishuiMusicAuth.shared.cookieHeader)
+        headers["X-Helios"] = Self.xHelios
+        headers["X-Medusa"] = Self.xMedusa
+        for (key, value) in headers {
+            request.setValue(value, forHTTPHeaderField: key)
+        }
+        let body: [String: Any] = [
+            "track_id": String(trackID),
+            "media_type": "track",
+            "queue_type": "",
+            "scene_name": "search",
+        ]
+        request.httpBody = try? JSONSerialization.data(withJSONObject: body)
+
+        guard let (data, response) = try? await session.data(for: request),
+              let http = response as? HTTPURLResponse,
+              (200..<300).contains(http.statusCode),
+              !data.isEmpty,
+              let json = try? JSONSerialization.jsonObject(with: data) else { return nil }
+
+        // 1) 正规结构：track_player.url_player_info 是二次请求地址
+        if let infoString = Self.stringValue(Self.deepFind(json, keys: ["url_player_info", "urlPlayerInfo"])),
+           infoString.hasPrefix("http"),
+           let infoURL = URL(string: infoString) {
+            var infoRequest = URLRequest(url: infoURL)
+            infoRequest.timeoutInterval = 20
+            infoRequest.setValue(Self.browserUA, forHTTPHeaderField: "User-Agent")
+            if let (infoData, infoResponse) = try? await session.data(for: infoRequest),
+               let infoHTTP = infoResponse as? HTTPURLResponse,
+               (200..<300).contains(infoHTTP.statusCode),
+               let infoJSON = try? JSONSerialization.jsonObject(with: infoData),
+               let picked = Self.pickPlayInfo(infoJSON) {
+                return picked
+            }
+        }
+
+        // 2) 平铺结构：直接带 play_auth + 音频地址
+        let playAuth = Self.stringValue(Self.deepFind(json, keys: ["play_auth", "playAuth", "PlayAuth", "spade_a", "spadeA"]))
+        let direct = Self.stringValue(Self.deepFind(json, keys: ["main_url", "backup_url", "play_url", "audio_url"]))
+        if !playAuth.isEmpty, direct.hasPrefix("http"), let directURL = URL(string: direct) {
+            return EncryptedStream(url: directURL, playAuth: playAuth)
+        }
+        return nil
+    }
+
+    private static func pickPlayInfo(_ json: Any) -> EncryptedStream? {
+        guard let list = deepFind(json, keys: ["PlayInfoList", "play_info_list"]) as? [[String: Any]],
+              !list.isEmpty else { return nil }
+        let sorted = list.sorted { intValue($0["Size"] ?? $0["size"]) > intValue($1["Size"] ?? $1["size"]) }
+        for item in sorted {
+            let urlString = stringValue(item["MainPlayUrl"] ?? item["BackupPlayUrl"] ?? item["main_url"] ?? item["backup_url"])
+            guard urlString.hasPrefix("http"), let streamURL = URL(string: urlString) else { continue }
+            let auth = stringValue(item["PlayAuth"] ?? item["play_auth"] ?? item["SpadeA"] ?? item["spade_a"])
+            guard !auth.isEmpty else { continue }
+            return EncryptedStream(url: streamURL, playAuth: auth)
+        }
+        return nil
+    }
+
     /// 歌词：分享页里是 KRC 句子（startMs + text），转成标准 LRC 交给 LyricParser。
     func lyric(trackID: Int) async -> String? {
         guard let page = try? await shareTrackPage(trackID: trackID) else { return nil }
@@ -408,6 +514,10 @@ final class QishuiMusicAPI {
     // MARK: - 汽水字段解析
 
     private static let mobileUA = "Mozilla/5.0 (iPhone; CPU iPhone OS 16_6 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/16.6 Mobile/15E148 Safari/604.1"
+
+    /// PC 接口所需的静态设备头（PC 客户端按版本内置，用于通过风控特征校验）
+    private static let xHelios = "SicAACJWDNiSHEX4DSBVXo3+TNXAHXt9Af6CkPaMTmSX1Jcg"
+    private static let xMedusa = "GBR+aez8IZPMw6JSzT62GUzbH3GODwMBg7ZESAAAAQk/GduVkAZWRUCTX0SGSLVDDQ/gYOFKM/adGsI29F3FyR/OAoj+AK7fOY1Pe1po0w3w850g3Y0xvZOEl35RaWIynTM+dvmKmsQLoBG2LPT9eoaLqF8pi6MjvRdIJK8PMnnwDYrreh4OQ85zqzZdCFytOf6cXPH4NImgdUgBceuFfUtCN8ZdI3bRTDD28J8OxDK8vsWjdzimSPNTIe6C2EKel/U+PcqXfkbs/ZWCvHyxmqgrLfu5tHAtnXuEbQf6J53G8I6wdY8JQ5wm8+7o37XUiWC8FCB6y+09/aB9q4LTwNEMOlv50fAQg/bT9RgB6+7jF+7RXZyIuNkXAuJb2uZeBSzfJVvw6VITls5AFSOdNu376GqKGm4T6M8V9HzT2L8cW8smYgNG6HJPjd3iVVcv8fjeJeAGolEPMBbBvbAjJCSQAOY6jo/RGbRvOUsDyZgJ6fEp8ncjXIcK6Nw1GSPOv7AXWILqyt5sBpFDvPlpJTqih5TWbmWSEBc52+OPX2DJKknmz4qBPrRdJ7QvtxA5nrLDBjc3doDJa2iv1FE/7nUQoGJ5njCFw2BYfT9LE3kxDVUtWzmYLtxzkFGpuhGdAuRYSSC2LiCgbGcaqIkDrUpa2yaVZNimFJi3s08+OCUllT5aQQIh/mv02EEXGXi1IV7UCWqTNEdzjZrat6P2rNQbG0DYXvj3sbTJX8+7mS/c6LD5sWZ4UjKiVo4PMRknYHv3syjwX4VuvF49u/+fHYWtv72Y+buTO0iuGDxIiOk6kNElV895F40J6WpZ59nPpg7Qum8ndQHko5xqtdAXIB/l//3/v+/3//8AAA=="
 
     /// 非 0 的 status_code 代表业务错误，把上游中文提示带出来。
     private static func apiStatusMessage(_ json: Any) -> String? {

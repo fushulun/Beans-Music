@@ -509,9 +509,10 @@ final class PlayerManager: NSObject, ObservableObject {
                     )
                 }
             } else if song.source == .qishui {
-                // 汽水：分享页服务端渲染直接给未加密的 m4a；VIP 加密曲目返回 nil
-                urlString = try? await QishuiMusicAPI.shared.trackPlaybackURL(trackID: song.id)
-                BeansLogger.shared.log("汽水解析：\(song.name) URL=\(urlString == nil ? "无" : "有")", level: .debug)
+                // 汽水：优先拿加密整曲 → 本地 spade 解密播放；拿不到再回退分享页试听直链
+                let resolvedURL = await QishuiMusicAPI.shared.playableURL(trackID: song.id)
+                urlString = resolvedURL?.absoluteString
+                BeansLogger.shared.log("汽水解析：\(song.name) URL=\(resolvedURL == nil ? "无" : "有") 本地解密=\(resolvedURL?.isFileURL == true ? "是" : "否")", level: .debug)
             } else if song.source == .qq, let mid = song.qqMid {
                 // QQ 官方地址失败后只走 QQ 第三方音源，不跨平台匹配同名歌曲。
                 let officialResult = try? await QQMusicAPI.shared.songURLResult(
