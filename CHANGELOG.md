@@ -1,5 +1,12 @@
 # Beans Music 更新日志
 
+## 1.6.33
+
+### 修复
+
+- `bdms.js` 改为**原生下载 + WKUserScript 注入**：`api.qishui.com` 的 CSP 会拦截跨域 `<script>`，导致 `Error: sdk unavailable`，现在绕过 CSP，页面上必有 `window.bdms`。
+- SDK 源码内存缓存，同一会话只下载一次。
+
 ## 1.6.32
 
 ### 修复

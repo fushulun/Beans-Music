@@ -57,17 +57,7 @@ final class QishuiPassportWeb {
         };
         window.codaXhrHooked = true;
     }
-    if (typeof window.bdms?.init !== 'function') {
-        await new Promise((resolve, reject) => {
-            const script = document.createElement('script');
-            script.charset = 'utf-8';
-            script.src = 'https://lf-headquarters-speed.yhgfb-cn-static.com/obj/rc-client-security/web/stable/1.0.0.41/bdms.js';
-            script.onload = resolve;
-            script.onerror = () => reject(new Error('sdk unavailable'));
-            document.head.appendChild(script);
-        });
-    }
-    if (typeof window.bdms?.init !== 'function') { throw new Error('bdms unavailable'); }
+    if (typeof window.bdms?.init !== 'function') { throw new Error('bdms unavailable (user script not injected)'); }
     await window.bdms.init({ aid: 386088, paths: ['/passport'] });
     return true;
     """
@@ -99,11 +89,35 @@ final class QishuiPassportWeb {
 
     // MARK: - 初始化
 
+    private static var cachedSDK: String?
+    private let sdkURL = URL(string: "https://lf-headquarters-speed.yhgfb-cn-static.com/obj/rc-client-security/web/stable/1.0.0.41/bdms.js")!
+
+    /// 原生下载官方 SDK 源码（页面 CSP 会拦截跨域 script，必须自己取）
+    private func loadSDK() async throws -> String {
+        if let cached = Self.cachedSDK, !cached.isEmpty { return cached }
+        var request = URLRequest(url: sdkURL)
+        request.timeoutInterval = 20
+        request.setValue("Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15", forHTTPHeaderField: "User-Agent")
+        let (data, response) = try await URLSession.shared.data(for: request)
+        guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode),
+              let text = String(data: data, encoding: .utf8), !text.isEmpty else {
+            throw QishuiError.message("Passport SDK 下载失败")
+        }
+        Self.cachedSDK = text
+        BeansLogger.shared.log("Passport SDK 已缓存 \(text.utf8.count) 字节", level: .info)
+        return text
+    }
+
     private func prepare() async throws {
         if prepared, webView != nil { return }
         if webView == nil {
+            let sdk = try await loadSDK()
             let configuration = WKWebViewConfiguration()
             configuration.websiteDataStore = .nonPersistent()
+            // 用 WKUserScript 注入，绕过页面 CSP 对跨域 <script> 的拦截
+            configuration.userContentController.addUserScript(
+                WKUserScript(source: sdk, injectionTime: .atDocumentStart, forMainFrameOnly: true)
+            )
             let view = WKWebView(frame: CGRect(x: 0, y: 0, width: 900, height: 600), configuration: configuration)
             webView = view
             view.load(URLRequest(url: URL(string: "https://api.qishui.com/")!))
