@@ -44,6 +44,7 @@ struct ProfileView: View {
     @State private var showWeChatOpenError = false
     @ObservedObject private var qqAuth = QQMusicAuth.shared
     @ObservedObject private var kugouAuth = KugouMusicAuth.shared
+    @ObservedObject private var qishuiAuth = QishuiMusicAuth.shared
     @ObservedObject private var platformPrefs = PlatformPreferenceStore.shared
     @AppStorage("beans.language") private var languageRaw = AppLanguage.chinese.rawValue
 
@@ -89,6 +90,9 @@ struct ProfileView: View {
         if platformPrefs.isEnabled(SearchProvider.kugou), kugouAuth.isLoggedIn {
                 parts.append(kugouAuth.nickname.isEmpty ? (isEnglish ? "Kugou Music Logged In" : "酷狗已登录") : kugouAuth.nickname)
         }
+        if qishuiAuth.isLoggedIn {
+                parts.append(qishuiAuth.nickname.isEmpty ? (isEnglish ? "Soda Music Logged In" : "汽水已登录") : qishuiAuth.nickname)
+        }
         if parts.isEmpty {
             return isEnglish ? "Sign in to sync \(displayPlatformSummary) playlists" : "登录后可同步 \(platformPrefs.summaryText) 歌单"
         }
@@ -99,6 +103,7 @@ struct ProfileView: View {
         (platformPrefs.isEnabled(SearchProvider.netease) && auth.isLoggedIn)
             || (platformPrefs.isEnabled(SearchProvider.qq) && qqAuth.isLoggedIn)
             || (platformPrefs.isEnabled(SearchProvider.kugou) && kugouAuth.isLoggedIn)
+            || qishuiAuth.isLoggedIn
     }
 
     /// 顶部标题 + 右上角设置齿轮
@@ -873,6 +878,7 @@ struct AccountHubSheet: View {
     @EnvironmentObject private var auth: AuthStore
     @ObservedObject private var qqAuth = QQMusicAuth.shared
     @ObservedObject private var kugouAuth = KugouMusicAuth.shared
+    @ObservedObject private var qishuiAuth = QishuiMusicAuth.shared
     @ObservedObject private var platformPrefs = PlatformPreferenceStore.shared
     @AppStorage("beans.language") private var languageRaw = AppLanguage.chinese.rawValue
     @Environment(\.dismiss) private var dismiss
@@ -880,9 +886,11 @@ struct AccountHubSheet: View {
     @State private var showNeteaseLogin = false
     @State private var showQQLogin = false
     @State private var showKugouLogin = false
+    @State private var showQishuiLogin = false
     @State private var confirmNeteaseLogout = false
     @State private var confirmQQLogout = false
     @State private var confirmKugouLogout = false
+    @State private var confirmQishuiLogout = false
 
     private var isEnglish: Bool { languageRaw == AppLanguage.english.rawValue }
     private var displayPlatformSummary: String {
@@ -906,6 +914,7 @@ struct AccountHubSheet: View {
                         if platformPrefs.isEnabled(SearchProvider.netease) { neteaseCard }
                         if platformPrefs.isEnabled(SearchProvider.qq) { qqCard }
                         if platformPrefs.isEnabled(SearchProvider.kugou) { kugouCard }
+                        qishuiCard
                         Text(isEnglish ? "Sign in to \(displayPlatformSummary) to sync playlists and improve playback availability" : "\(platformPrefs.summaryText) 登录后可同步歌单并提升可播成功率")
                             .font(BeansFont.appFont(11))
                             .foregroundStyle(Color.beansComment)
@@ -936,6 +945,10 @@ struct AccountHubSheet: View {
             KugouLoginSheet()
                 .environmentObject(theme)
         }
+        .sheet(isPresented: $showQishuiLogin) {
+            QishuiLoginSheet()
+                .environmentObject(theme)
+        }
         .confirmationDialog("退出网易云登录？", isPresented: $confirmNeteaseLogout, titleVisibility: .visible) {
             Button("退出登录", role: .destructive) {
                 auth.logout()
@@ -957,6 +970,14 @@ struct AccountHubSheet: View {
                 kugouAuth.logout()
                 WebLoginDataCleaner.clearKugou()
                 ToastCenter.shared.show("已退出酷狗音乐")
+            }
+            Button("取消", role: .cancel) {}
+        }
+        .confirmationDialog("退出汽水音乐？", isPresented: $confirmQishuiLogout, titleVisibility: .visible) {
+            Button("退出登录", role: .destructive) {
+                qishuiAuth.logout()
+                WebLoginDataCleaner.clearQishui()
+                ToastCenter.shared.show("已退出汽水音乐")
             }
             Button("取消", role: .cancel) {}
         }
@@ -1109,6 +1130,63 @@ struct AccountHubSheet: View {
                 Text(kugouAuth.isLoggedIn ? "退出" : "登录")
                     .font(BeansFont.appFont(13, .medium))
                     .foregroundStyle(kugouAuth.isLoggedIn ? Color.red : Color.beansAmber)
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 6)
+                    .background { BeansSurface(shape: Capsule()) }
+            }
+            .padding(14)
+            .background {
+                BeansGlass(shape: RoundedRectangle(cornerRadius: 20, style: .continuous))
+            }
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(GlassPressButtonStyle(scale: 0.97))
+    }
+
+    /// 汽水音乐账号卡片：网页登录 / 抖音扫码 / 粘贴 Cookie 三合一
+    private var qishuiCard: some View {
+        Button {
+            BeansHaptics.tap()
+            if qishuiAuth.isLoggedIn { confirmQishuiLogout = true } else { showQishuiLogin = true }
+        } label: {
+            HStack(spacing: 14) {
+                ZStack {
+                    RoundedRectangle(cornerRadius: 12, style: .continuous)
+                        .fill(LinearGradient(
+                            colors: [Color(red: 0.62, green: 0.95, blue: 0.35), Color(red: 0.33, green: 0.78, blue: 0.10)],
+                            startPoint: .topLeading,
+                            endPoint: .bottomTrailing
+                        ))
+                        .frame(width: 48, height: 48)
+                    Image(systemName: "drop.fill")
+                        .font(.system(size: 20, weight: .semibold))
+                        .foregroundStyle(Color.white)
+                }
+                VStack(alignment: .leading, spacing: 3) {
+                    Text("汽水音乐")
+                        .font(BeansFont.appFont(15, .semibold))
+                        .foregroundStyle(Color.beansLabel)
+                    HStack(spacing: 6) {
+                        Group {
+                            if qishuiAuth.isLoggedIn {
+                                Text(qishuiAuth.nickname.isEmpty ? NSLocalizedString("已登录", comment: "") : qishuiAuth.nickname)
+                            } else {
+                                Text(LocalizedStringKey("未登录 · 抖音账号网页 / 扫码登录"))
+                            }
+                        }
+                        .font(BeansFont.appFont(12))
+                        .foregroundStyle(Color.beansComment)
+                        .lineLimit(2)
+                        .minimumScaleFactor(0.8)
+                        if qishuiAuth.isLoggedIn, let badge = qishuiAuth.vipBadge {
+                            VIPBadgeView(text: badge)
+                        }
+                    }
+                }
+                Spacer()
+                Text(qishuiAuth.isLoggedIn ? "退出" : "登录")
+                    .font(BeansFont.appFont(13, .medium))
+                    .foregroundStyle(qishuiAuth.isLoggedIn ? Color.red : Color.beansAmber)
                     .padding(.horizontal, 14)
                     .padding(.vertical, 6)
                     .background { BeansSurface(shape: Capsule()) }

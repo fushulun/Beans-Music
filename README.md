@@ -7,7 +7,7 @@ This repository contains the public iOS client.
 ## Highlights
 
 - NetEase Cloud Music, QQ Music, and Kugou Music browsing and search
-- Account login, synced playlists, favorites, rankings, artists, albums, and recent plays
+- Account login (NetEase / QQ Music / Kugou Music / Soda Music), synced playlists, favorites, rankings, artists, albums, and recent plays
 - Playback queue, shuffle, repeat, playback speed, sleep timer, background playback, and lock-screen controls
 - Lyrics with translation, appearance controls, scrolling, and interactive seeking
 - Multiple player layouts, Liquid Glass styling on supported systems, themes, wallpapers, and equalizer controls
@@ -29,6 +29,9 @@ Beans/
   NetEaseAPI.swift            NetEase integration
   QQMusicAPI.swift            QQ Music integration
   KugouMusicAPI.swift         Kugou integration
+  QishuiMusicAPI.swift        Soda Music (汽水音乐) login and profile
+  QishuiMusicAuth.swift       Soda Music cookie auth store
+  QishuiLoginSheet.swift      Soda Music web / QR / cookie login UI
   UnblockService.swift        User-configured source resolution
   DownloadManager.swift       Audio download and export
   Theme.swift                 Theme and wallpaper state

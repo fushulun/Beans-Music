@@ -14,6 +14,11 @@ enum WebLoginDataCleaner {
         clear(domains: ["kugou.com", "login-user.kugou.com", "h5.kugou.com"])
     }
 
+    /// 汽水音乐走抖音 passport，退出时要一起清抖音域
+    static func clearQishui() {
+        clear(domains: ["qishui.com", "douyin.com", "sso.douyin.com"])
+    }
+
     private static func clear(domains: [String]) {
         let store = WKWebsiteDataStore.default()
         store.httpCookieStore.getAllCookies { cookies in
