@@ -41,6 +41,12 @@ final class QishuiPassportWeb {
     });
     if (typeof window.bdms?.init !== 'function') { throw new Error('bdms unavailable'); }
     await window.bdms.init({ aid: 386088, paths: ['/passport'] });
+    if (!window.__qishuiMsToken) {
+        const bytes = new Uint8Array(90);
+        crypto.getRandomValues(bytes);
+        window.__qishuiMsToken = btoa(String.fromCharCode(...bytes))
+            .replace(/\\+/g, '-').replace(/\\//g, '_').replace(/=+$/, '');
+    }
     window.__qishuiBdmsReady = true;
     return true;
     """
@@ -50,6 +56,7 @@ final class QishuiPassportWeb {
     for (const [key, value] of Object.entries(params)) {
         url.searchParams.set(key, value);
     }
+    url.searchParams.set('msToken', window.__qishuiMsToken);
     const response = await fetch(url.toString(), { credentials: 'include', cache: 'no-store' });
     return await response.text();
     """
@@ -59,6 +66,7 @@ final class QishuiPassportWeb {
     for (const [key, value] of Object.entries(query)) {
         url.searchParams.set(key, value);
     }
+    url.searchParams.set('msToken', window.__qishuiMsToken);
     const response = await fetch(url.toString(), {
         method: 'POST',
         credentials: 'include',
@@ -143,7 +151,8 @@ final class QishuiPassportWeb {
             return .waiting
         }
         let raw = Self.string((json["data"] as? [String: Any])?["status"]).lowercased()
-        Self.logStatus(raw)
+        let message = Self.string(json["message"])
+        Self.logStatus(raw, message: message)
         switch raw {
         case "new", "", "1": return .waiting
         case "scanned", "scan", "2": return .scanned
@@ -202,11 +211,12 @@ final class QishuiPassportWeb {
         }
     }
 
-    /// 状态只在变化时打日志，避免轮询刷屏
+    /// 状态只在变化时打日志，避免轮询刷屏；同时留一条 debug 原始状态便于排查
     private static var lastLoggedStatus = ""
-    private static func logStatus(_ status: String) {
+    private static func logStatus(_ status: String, message: String) {
         guard status != lastLoggedStatus else { return }
         lastLoggedStatus = status
         BeansLogger.shared.log("汽水扫码状态：\(status.isEmpty ? "new" : status)", level: .info)
+        BeansLogger.shared.log("汽水扫码原始返回：status=\(status.isEmpty ? "(空)" : status) message=\(message.isEmpty ? "(空)" : message)", level: .debug)
     }
 }
