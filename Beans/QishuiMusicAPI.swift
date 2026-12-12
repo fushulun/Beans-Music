@@ -512,6 +512,67 @@ final class QishuiMusicAPI {
         return nickname.isEmpty ? "汽水音乐用户" : nickname
     }
 
+    // MARK: - 分享页导入（免签，不需要登录）
+
+    /// 从分享链接/纯数字里取 playlist_id
+    static func playlistID(from text: String) -> Int? {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let value = Int(trimmed), value > 0 { return value }
+        if let range = trimmed.range(of: "playlist_id=") {
+            let rest = trimmed[range.upperBound...]
+            let digits = rest.prefix { $0.isNumber }
+            if let value = Int(digits), value > 0 { return value }
+        }
+        // 兜底：取最长的一段连续数字（分享短链重定向后就是带 id 的 URL）
+        var best = ""
+        var current = ""
+        for ch in trimmed {
+            if ch.isNumber {
+                current.append(ch)
+                if current.count > best.count { best = current }
+            } else {
+                current = ""
+            }
+        }
+        if best.count >= 10, let value = Int(best) { return value }
+        return nil
+    }
+
+    /// 分享页 SSR 出的歌单元信息（标题/封面/曲目数），无需登录与签名
+    func playlistMeta(playlistID: Int) async -> Playlist? {
+        guard let page = try? await sharePlaylistPage(playlistID: playlistID) else { return nil }
+        let info = page["playlistInfo"] as? [String: Any] ?? [:]
+        let rawID = Self.int64Value(info["id"]) ?? Int64(playlistID)
+        let title = Self.stringValue(info["title"]).trimmingCharacters(in: .whitespacesAndNewlines)
+        guard rawID > 0, !title.isEmpty else { return nil }
+        let cover = Self.coverURLString(info["url_cover"])
+        return Playlist(
+            id: Int(rawID),
+            name: title,
+            coverURL: cover.flatMap { URL(string: $0) },
+            trackCount: Self.intValue(info["count_tracks"]),
+            source: .qishui
+        )
+    }
+
+    private func sharePlaylistPage(playlistID: Int) async throws -> [String: Any]? {
+        guard let url = URL(string: "https://music.douyin.com/qishui/share/playlist?playlist_id=" + String(playlistID)) else {
+            return nil
+        }
+        var request = URLRequest(url: url)
+        request.timeoutInterval = 20
+        request.setValue(Self.mobileUA, forHTTPHeaderField: "User-Agent")
+        request.setValue("text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8", forHTTPHeaderField: "Accept")
+
+        let (data, response) = try await session.data(for: request)
+        guard let http = response as? HTTPURLResponse, http.statusCode == 200 else { return nil }
+        guard let html = String(data: data, encoding: .utf8) else { return nil }
+        guard let json = Self.routerJSON(from: html) else { return nil }
+        guard let loader = json["loaderData"] as? [String: Any],
+              let page = loader["playlist_page"] as? [String: Any] else { return nil }
+        return page
+    }
+
     // MARK: - 音乐库：我的歌单 / 歌单歌曲 / 播放地址
 
     /// 当前账号的汽水歌单。GET /luna/pc/me/playlist（aid/iid/version_code + 登录 Cookie）。
