@@ -297,15 +297,17 @@ final class QishuiPassportWeb {
             (try? JSONSerialization.jsonObject(with: Data(text.utf8))) as? [String: Any]
         }
         var json = decode(response.text)
-        let firstStatus = Self.string((json?["data"] as? [String: Any])?["status"])
-        let firstMessage = Self.string(json?["message"]).lowercased()
-        if json == nil || (firstStatus.isEmpty && firstMessage == "error") {
-            // 官方两套参数（is_frontier）在不同风控分支行为不同，失败时换另一套再问一次
-            try? await Task.sleep(nanoseconds: 800_000_000)
-            let altBody = body.replacingOccurrences(of: "is_frontier=false", with: "is_frontier=true")
-            response = try await send(path: "/passport/web/check_qrconnect/", query: query, method: "POST", body: altBody)
+        var code = ((json?["data"] as? [String: Any])?["error_code"] as? NSNumber)?.intValue ?? 0
+        // 2156「系统繁忙」多为确认瞬间的抖动/限流：放慢节奏，同参数重试一次，不再左右横跳
+        if code == 2156 {
+            try? await Task.sleep(nanoseconds: 4_000_000_000)
+            response = try await send(path: "/passport/web/check_qrconnect/", query: query, method: "POST", body: body)
             json = decode(response.text)
-            BeansLogger.shared.log("汽水轮询重试（is_frontier=true）", level: .info)
+            code = ((json?["data"] as? [String: Any])?["error_code"] as? NSNumber)?.intValue ?? 0
+            if code == 2156 {
+                BeansLogger.shared.log("汽水轮询繁忙（2156），等待下一轮", level: .debug)
+                return .waiting
+            }
         }
         guard let json else { return .waiting }
         let raw = Self.string((json["data"] as? [String: Any])?["status"]).lowercased()
