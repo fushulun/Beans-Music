@@ -80,9 +80,9 @@ final class QishuiAudioDecryptor {
     // MARK: - 解密主流程
 
     static func decrypt(_ data: Data, playAuth: String) -> Data? {
-        guard let hexKey = spadeKey(fromPlayAuth: playAuth),
-              let keyData = Data(hexString: hexKey),
-              keyData.count == kCCKeySizeAES128 else { return nil }
+        guard let hexKey = spadeKey(fromPlayAuth: playAuth) else { return nil }
+        let keyData = Data(hexString: hexKey)
+        guard keyData.count == kCCKeySizeAES128 else { return nil }
         return decryptMP4(data, key: [UInt8](keyData))
     }
 
@@ -281,22 +281,5 @@ final class QishuiAudioDecryptor {
             }
             index += 1
         }
-    }
-}
-
-private extension Data {
-    init?(hexString: String) {
-        let cleaned = hexString.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard cleaned.count % 2 == 0, !cleaned.isEmpty else { return nil }
-        var bytes: [UInt8] = []
-        bytes.reserveCapacity(cleaned.count / 2)
-        var index = cleaned.startIndex
-        while index < cleaned.endIndex {
-            let next = cleaned.index(index, offsetBy: 2)
-            guard let byte = UInt8(cleaned[index..<next], radix: 16) else { return nil }
-            bytes.append(byte)
-            index = next
-        }
-        self = Data(bytes)
     }
 }

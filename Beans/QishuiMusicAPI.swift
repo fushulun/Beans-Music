@@ -431,12 +431,11 @@ final class QishuiMusicAPI {
               let json = try? JSONSerialization.jsonObject(with: data) else { return nil }
 
         // 1) 正规结构：track_player.url_player_info 是二次请求地址
-        if let infoString = Self.stringValue(Self.deepFind(json, keys: ["url_player_info", "urlPlayerInfo"])),
-           infoString.hasPrefix("http"),
-           let infoURL = URL(string: infoString) {
+        let infoString = Self.stringValue(Self.deepFind(json, keys: ["url_player_info", "urlPlayerInfo"]))
+        if infoString.hasPrefix("http"), let infoURL = URL(string: infoString) {
             var infoRequest = URLRequest(url: infoURL)
             infoRequest.timeoutInterval = 20
-            infoRequest.setValue(Self.browserUA, forHTTPHeaderField: "User-Agent")
+            infoRequest.setValue(browserUA, forHTTPHeaderField: "User-Agent")
             if let (infoData, infoResponse) = try? await session.data(for: infoRequest),
                let infoHTTP = infoResponse as? HTTPURLResponse,
                (200..<300).contains(infoHTTP.statusCode),
