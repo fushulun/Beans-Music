@@ -1,5 +1,11 @@
 # Beans Music 更新日志
 
+## 1.6.43
+
+### 修复（关键）
+
+- 服务端 `get_qrcode` 返回的二维码实际编码的是 `uc_sdk=scan-auth`（设备验证）链接，扫它只会触发安全验证并最终 2156；现在改用 `qrcode_index_url` 里的 token 构造官方 `https://bff-pc.qishui.com/light/invoke/scan_login?...&os=Windows` 登录路由，并用 CoreImage 本地渲染二维码。
+
 ## 1.6.42
 
 ### 修复

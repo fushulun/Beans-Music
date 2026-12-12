@@ -1,5 +1,7 @@
+import CoreImage.CIFilterBuiltins
 import Foundation
 import Security
+import UIKit
 import WebKit
 
 /// 汽水官方 passport 登录（照搬 Coda `QishuiPassportSession` 的做法）：
@@ -273,8 +275,16 @@ final class QishuiPassportWeb {
         }
         let token = Self.string(payload["token"])
         guard !token.isEmpty else { throw QishuiError.message("汽水扫码 token 缺失") }
-        BeansLogger.shared.log("汽水 Passport 二维码就绪（bdms 已签名）", level: .info)
-        return QR(token: token, imageData: Self.imageData(Self.string(payload["qrcode"])))
+
+        // 服务端下发的 qrcode 图其实是 uc_sdk=scan-auth 的“设备验证”二维码，扫了只会触发安全验证；
+        // 登录必须用 qrcode_index_url 里的 token 走官方 scan_login 路由，并自己渲染二维码。
+        let indexURL = Self.string(payload["qrcode_index_url"])
+        let scanToken = URLComponents(string: indexURL)?
+            .queryItems?.first(where: { $0.name == "token" })?.value ?? token
+        let scanURL = Self.scanLoginURL(token: scanToken)
+        let image = Self.qrImage(scanURL) ?? Self.imageData(Self.string(payload["qrcode"]))
+        BeansLogger.shared.log("汽水 Passport 二维码就绪（scan_login 路由，token=\(scanToken.suffix(6)))", level: .info)
+        return QR(token: token, imageData: image)
     }
 
     func poll(token: String) async throws -> Status {
@@ -359,6 +369,25 @@ final class QishuiPassportWeb {
     }
 
     // MARK: - 工具
+
+    private static func scanLoginURL(token: String) -> String {
+        let encoded = token.replacingOccurrences(of: "+", with: "%2B")
+        let name = "Beans"
+            .addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? "Beans"
+        return "https://bff-pc.qishui.com/light/invoke/scan_login?token=\(encoded)&os=Windows&computer_name=\(name)"
+    }
+
+    /// 用系统 CoreImage 生成二维码，避免依赖服务端的 scan-auth 图
+    private static func qrImage(_ text: String) -> Data? {
+        let filter = CIFilter.qrCodeGenerator()
+        filter.message = Data(text.utf8)
+        filter.correctionLevel = "M"
+        guard let output = filter.outputImage else { return nil }
+        let scaled = output.transformed(by: CGAffineTransform(scaleX: 10, y: 10))
+        let context = CIContext()
+        guard let cgImage = context.createCGImage(scaled, from: scaled.extent) else { return nil }
+        return UIImage(cgImage: cgImage).pngData()
+    }
 
     private static func installID() -> String {
         let key = "beans.qishui.passport.iid"
