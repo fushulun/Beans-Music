@@ -1,5 +1,13 @@
 # Beans Music 更新日志
 
+## 1.6.31
+
+### 修复与调整
+
+- Passport WebKit 失败时输出真实 JS 异常文本（`WKJavaScriptExceptionMessage`），不再只有「发生了JavaScript异常」。
+- 轮询补齐 `X-Tt-Passport-Csrf-Token`，`is_frontier` 改为 `false`（与官方 SDK 一致）。
+- `error_code=2156`（系统繁忙）自动重试 2 次，每次间隔 1.2 秒，避免确认瞬间的抖动直接判失败。
+
 ## 1.6.30
 
 ### 变更

@@ -392,7 +392,7 @@ final class QishuiMusicAPI {
         }
     }
 
-    private func pollQishuiQR(token: String, cookies: String) async throws -> QRState {
+    private func pollQishuiQR(token: String, cookies: String, attempt: Int = 0) async throws -> QRState {
         var comps = URLComponents(string: apiBase + "/passport/web/check_qrconnect/")
         comps?.queryItems = [
             URLQueryItem(name: "passport_jssdk_version", value: "2.4.13"),
@@ -410,11 +410,15 @@ final class QishuiMusicAPI {
         let effectiveCookies = cookies.isEmpty ? Self.currentQishuiCookieHeader() : cookies
         if !effectiveCookies.isEmpty {
             request.setValue(effectiveCookies, forHTTPHeaderField: "Cookie")
+            if let csrf = Self.cookieValue("passport_csrf_token", in: effectiveCookies)
+                ?? Self.cookieValue("passport_csrf_token_default", in: effectiveCookies) {
+                request.setValue(csrf, forHTTPHeaderField: "X-Tt-Passport-Csrf-Token")
+            }
         }
         request.httpBody = Self.formBody([
             "need_logo": "false",
             "need_short_url": "false",
-            "is_frontier": "true",
+            "is_frontier": "false",
             "token": token,
             "is_new_login": "1",
             "next": apiBase,
@@ -429,6 +433,13 @@ final class QishuiMusicAPI {
             let text = String(data: data, encoding: .utf8) ?? ""
             BeansLogger.shared.log("汽水轮询返回非 JSON：\(text.prefix(80))", level: .warn)
             return .waiting
+        }
+
+        // 2156「系统繁忙」多为确认瞬间的服务端抖动，重试几次再报错
+        let errorCode = Self.intValue((json["data"] as? [String: Any])?["error_code"])
+        if errorCode == 2156, attempt < 2 {
+            try? await Task.sleep(nanoseconds: 1_200_000_000)
+            return try await pollQishuiQR(token: token, cookies: cookies, attempt: attempt + 1)
         }
 
         // 汽水 passport 的 status 是字符串：new / scanning / confirmed / expired / refused
@@ -488,6 +499,17 @@ final class QishuiMusicAPI {
         Self.clearPassportCookies()
         let nickname = profile?.nickname ?? QishuiMusicAuth.shared.nickname
         return nickname.isEmpty ? "汽水音乐用户" : nickname
+    }
+
+    private static func cookieValue(_ name: String, in header: String) -> String? {
+        for part in header.split(separator: ";") {
+            let kv = part.split(separator: "=", maxSplits: 1, omittingEmptySubsequences: false)
+            guard kv.count == 2 else { continue }
+            if kv[0].trimmingCharacters(in: .whitespaces) == name {
+                return kv[1].trimmingCharacters(in: .whitespaces)
+            }
+        }
+        return nil
     }
 
     private static func formBody(_ fields: [String: String]) -> Data? {

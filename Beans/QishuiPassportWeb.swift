@@ -115,9 +115,13 @@ final class QishuiPassportWeb {
             if state == "complete", let host = webView.url?.host, host.contains("qishui.com") { break }
             try await Task.sleep(nanoseconds: 250_000_000)
         }
-        _ = try await webView.callAsyncJavaScript(Self.bootstrap,
-                                                  arguments: ["securitySeed": Self.securitySeed()],
-                                                  in: nil, contentWorld: .page)
+        do {
+            _ = try await webView.callAsyncJavaScript(Self.bootstrap,
+                                                      arguments: ["securitySeed": Self.securitySeed()],
+                                                      in: nil, contentWorld: .page)
+        } catch {
+            throw QishuiError.message("Passport JS 异常：\(Self.jsMessage(error))")
+        }
         prepared = true
     }
 
@@ -157,12 +161,17 @@ final class QishuiPassportWeb {
             headers["X-Tt-Passport-Csrf-Token"] = csrf
         }
 
-        let value = try await webView.callAsyncJavaScript(Self.sendScript, arguments: [
-            "address": url.absoluteString,
-            "method": method,
-            "requestHeaders": headers,
-            "body": body.map { $0 as Any } ?? NSNull(),
-        ], in: nil, contentWorld: .page)
+        let value: Any?
+        do {
+            value = try await webView.callAsyncJavaScript(Self.sendScript, arguments: [
+                "address": url.absoluteString,
+                "method": method,
+                "requestHeaders": headers,
+                "body": body.map { $0 as Any } ?? NSNull(),
+            ], in: nil, contentWorld: .page)
+        } catch {
+            throw QishuiError.message("Passport 请求异常：\(Self.jsMessage(error))")
+        }
 
         guard let text = value as? String,
               let data = text.data(using: .utf8),
@@ -285,6 +294,15 @@ final class QishuiPassportWeb {
             return Data(base64Encoded: String(parts[1]))
         }
         return Data(base64Encoded: text)
+    }
+
+    /// 取 WKWebView 的真实 JS 异常文本，避免只看到「发生了JavaScript异常」
+    private static func jsMessage(_ error: Error) -> String {
+        let info = (error as NSError).userInfo
+        if let message = info["WKJavaScriptExceptionMessage"] as? String, !message.isEmpty {
+            return message
+        }
+        return error.localizedDescription
     }
 
     private static func string(_ value: Any?) -> String {
