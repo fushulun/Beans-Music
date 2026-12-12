@@ -146,43 +146,25 @@ final class QishuiMusicAPI {
 
     // MARK: - 账号资料 / 登录态校验
 
-    /// 用给定 Cookie 调 /luna/pc/me。返回 nil 表示接口没认这份登录态或网络不可达。
+    /// 用官方 `/luna/pc/me` 校验账号。登录态 Cookie 不会发送到任何第三方签名服务。
     func validate(cookies: [String: String]) async -> QishuiUserProfile? {
-        guard let cookieHeader = Self.cookieHeader(from: cookies) else { return nil }
-
-        var comps = URLComponents(string: apiBase + "/luna/pc/me")
-        comps?.queryItems = pcQuery().map { URLQueryItem(name: $0.0, value: $0.1) }
-        guard var url = comps?.url else { return nil }
-
+        let accountCookies = QishuiMusicAuth.accountCookies(cookies)
+        guard let cookieHeader = Self.cookieHeader(from: accountCookies) else { return nil }
+        var components = URLComponents(string: apiBase + "/luna/pc/me")
+        components?.queryItems = [URLQueryItem(name: "aid", value: aid)]
+        guard let url = components?.url else { return nil }
         var request = URLRequest(url: url)
         request.httpMethod = "GET"
-        var headers = pcHeaders(cookieHeader: cookieHeader)
-        if let signature = await QishuiSigner.shared.sign(url: url.absoluteString, method: "GET",
-                                                          headers: headers,
-                                                          timestamp: Int64(Date().timeIntervalSince1970 * 1000)) {
-            headers["X-Helios"] = signature.helios
-            headers["X-Medusa"] = signature.medusa
-            var items = comps?.queryItems ?? []
-            if let msToken = signature.msToken, !msToken.isEmpty {
-                items.append(URLQueryItem(name: "msToken", value: msToken))
-            }
-            if let aBogus = signature.aBogus, !aBogus.isEmpty {
-                items.append(URLQueryItem(name: "a_bogus", value: aBogus))
-            }
-            comps?.queryItems = items
-            if let rebuilt = comps?.url { url = rebuilt; request.url = rebuilt }
-        }
-        for (key, value) in headers {
-            request.setValue(value, forHTTPHeaderField: key)
-        }
-
+        request.setValue(Self.pcUAOld, forHTTPHeaderField: "User-Agent")
+        request.setValue(cookieHeader, forHTTPHeaderField: "Cookie")
+        request.setValue("application/json", forHTTPHeaderField: "Accept")
         do {
             let (data, response) = try await session.data(for: request)
-            guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode) else {
-                return nil
-            }
-            guard let json = try? JSONSerialization.jsonObject(with: data) else { return nil }
-            return Self.parseProfile(json, fallbackCookies: cookies)
+            guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode),
+                  let json = try? JSONSerialization.jsonObject(with: data),
+                  let dictionary = json as? [String: Any],
+                  Self.intValue(dictionary["error_code"]) == 0 else { return nil }
+            return Self.parseProfile(dictionary, fallbackCookies: accountCookies)
         } catch {
             return nil
         }
@@ -207,25 +189,13 @@ final class QishuiMusicAPI {
     // MARK: - 抖音 passport 扫码登录
 
     func fetchQRCode() async throws -> QRLogin {
-        // 首选：WebKit + 官方 bdms.js，a_bogus / msToken 由 SDK 在页面内现场签
-        do {
-            let web = try await QishuiPassportWeb.shared.qrCode()
-            BeansLogger.shared.log("汽水二维码通道：Passport WebKit(bdms) 成功", level: .info)
-            return QRLogin(token: web.token, imageData: web.imageData, scanURL: "", channel: .passport)
-        } catch {
-            BeansLogger.shared.log("汽水 Passport WebKit 失败：\(error.localizedDescription)，回退纯 HTTP", level: .warn)
-        }
-        // 先走汽水 PC passport（aid 386088），拿到的 sessionid 才能过 /luna/pc 的鉴权
-        do {
-            let qr = try await fetchQishuiQRCode()
-            BeansLogger.shared.log("汽水二维码通道：汽水 passport 成功", level: .info)
-            return qr
-        } catch {
-            BeansLogger.shared.log("汽水二维码通道失败：\(error.localizedDescription)，回退抖音通道", level: .warn)
-        }
-        let qr = try await fetchDouyinQRCode()
-        BeansLogger.shared.log("汽水二维码通道：抖音 passport 成功", level: .info)
-        return qr
+        // 只使用汽水官方 Passport。旧的纯 HTTP / 抖音二维码无法形成汽水会话，
+        // 不再回退到会生成“能扫但登录无效”二维码的通道。
+        let web = try await QishuiPassportWeb.shared.qrCode()
+        return QRLogin(token: web.token,
+                       imageData: web.imageData,
+                       scanURL: web.scanURL,
+                       channel: .passport)
     }
 
     private func fetchQishuiQRCode() async throws -> QRLogin {
@@ -365,15 +335,20 @@ final class QishuiMusicAPI {
 
     /// WebKit + bdms 通道：状态来自页面内签名请求，确认后直接从 WebView 收割 Cookie
     private func pollPassportQR(token: String) async -> QRState {
-        let status: QishuiPassportWeb.Status?
+        let status: QishuiPassportWeb.Status
         do {
             status = try await QishuiPassportWeb.shared.poll(token: token)
+        } catch is CancellationError {
+            return .waiting
+        } catch let error as URLError {
+            BeansLogger.shared.log("汽水 Passport 网络波动：\(error.code.rawValue)", level: .debug)
+            return .waiting
         } catch {
-            BeansLogger.shared.log("汽水 Passport 轮询异常：\(error.localizedDescription)", level: .warn)
-            status = nil
+            BeansLogger.shared.log("汽水 Passport 登录失败：\(error.localizedDescription)", level: .warn)
+            return .error(error.localizedDescription)
         }
         switch status {
-        case .waiting, .none:
+        case .waiting:
             return .waiting
         case .scanned:
             return .scanned
@@ -381,14 +356,20 @@ final class QishuiMusicAPI {
             return .expired
         case .confirmed:
             let cookies = await QishuiPassportWeb.shared.cookies()
-            guard !cookies.isEmpty else {
-                return .error("已确认登录但没有取到汽水会话 Cookie")
+            guard QishuiMusicAuth.loginValidationMessage(cookies) == nil else {
+                return .error("已确认登录但没有取到汽水账号会话，请重新扫码")
             }
-            QishuiMusicAuth.shared.importCookies(cookies)
-            await refreshProfile()
-            let nickname = QishuiMusicAuth.shared.nickname
-            BeansLogger.shared.log("汽水 Passport 登录完成：\(nickname.isEmpty ? "已取到会话" : nickname)", level: .info)
-            return .success(nickname.isEmpty ? "汽水音乐账号" : nickname)
+            guard let profile = await validate(cookies: cookies) else {
+                return .error("汽水账号校验未通过，请重新扫码或检查网络")
+            }
+            QishuiMusicAuth.shared.importCookies(
+                cookies,
+                nickname: profile.nickname,
+                avatar: profile.avatarURL,
+                uid: profile.uid
+            )
+            BeansLogger.shared.log("汽水 Passport 登录完成", level: .info)
+            return .success(profile.nickname.isEmpty ? "汽水音乐账号" : profile.nickname)
         }
     }
 
@@ -592,118 +573,84 @@ final class QishuiMusicAPI {
 
     // MARK: - 音乐库：我的歌单 / 歌单歌曲 / 播放地址
 
-    /// 当前账号的汽水歌单。GET /luna/pc/me/playlist（aid/iid/version_code + 登录 Cookie）。
+    /// 当前账号的全部汽水歌单。只使用官方接口，按服务端游标拉完整分页。
     func userPlaylists() async throws -> [Playlist] {
         let auth = QishuiMusicAuth.shared
         guard auth.isLoggedIn else { return [] }
-
-        var lastError: Error?
-        // 风控（ERR_REQUEST_FORBIDDEN）同时受「Cookie 组合」和「请求指纹」影响，逐档退让：
-        // Cookie：sessionid → sessionid+uid_tt → 完整串
-        // 参数：官方默认（固定 iid、不带签名头）→ 精简 → 完整 PC 参数
-        for (label, cookie) in Self.pcCookieVariants() {
-            for mode in Self.PlaylistRequestMode.allCases {
-                do {
-                    let list = try await fetchUserPlaylists(cookieHeader: cookie, mode: mode)
-                    if !list.isEmpty {
-                        BeansLogger.shared.log("汽水歌单命中：cookie=\(label) 参数=\(mode.rawValue) 数量=\(list.count)", level: .info)
-                        return list
-                    }
-                } catch {
-                    lastError = error
-                    BeansLogger.shared.log("汽水歌单尝试失败：cookie=\(label) 参数=\(mode.rawValue) 原因=\(error.localizedDescription)", level: .warn)
+        do {
+            var cursor = ""
+            var visitedCursors = Set<String>()
+            var seenIDs = Set<Int>()
+            var result: [Playlist] = []
+            for _ in 0..<100 {
+                let page = try await fetchUserPlaylists(cookieHeader: auth.cookieHeader, cursor: cursor)
+                for playlist in page.playlists where seenIDs.insert(playlist.id).inserted {
+                    result.append(playlist)
                 }
+                guard page.hasMore, page.rawCount > 0 else {
+                    BeansLogger.shared.log("汽水歌单同步完成：\(result.count) 个", level: .info)
+                    return result
+                }
+                let nextCursor = page.nextCursor.isEmpty
+                    ? String((Int(cursor) ?? 0) + page.rawCount)
+                    : page.nextCursor
+                guard !nextCursor.isEmpty, visitedCursors.insert(nextCursor).inserted else {
+                    throw QishuiError.message("汽水歌单分页游标异常，请稍后重试")
+                }
+                cursor = nextCursor
             }
+            throw QishuiError.message("汽水歌单分页过多，已停止同步")
+        } catch {
+            // 老版本接口不可用时，收藏混合流仍可能返回部分歌单实体。
+            let fallback = await collectionPlaylists()
+            if !fallback.isEmpty { return fallback }
+            throw error
         }
-
-        // 兜底：我的收藏混合流里也带歌单实体
-        let fallback = await collectionPlaylists()
-        if !fallback.isEmpty {
-            BeansLogger.shared.log("汽水歌单走收藏混合流兜底：\(fallback.count) 个", level: .info)
-            return fallback
-        }
-        if let lastError { throw lastError }
-        return []
     }
 
-    /// 单次 /luna/pc/me/playlist 请求
-    private func fetchUserPlaylists(cookieHeader: String, mode: PlaylistRequestMode) async throws -> [Playlist] {
-        var comps = URLComponents(string: apiBase + "/luna/pc/me/playlist")
-        switch mode {
-        case .signed, .full:
-            var items = pcQuery().map { URLQueryItem(name: $0.0, value: $0.1) }
-            items.append(URLQueryItem(name: "cursor", value: ""))
-            items.append(URLQueryItem(name: "count", value: "50"))
-            comps?.queryItems = items
-        case .qishuiDefault:
-            comps?.queryItems = [
-                URLQueryItem(name: "aid", value: aid),
-                URLQueryItem(name: "iid", value: Self.fixedPCIid),
-                URLQueryItem(name: "version_code", value: "30020100"),
-            ]
-        case .minimal:
-            comps?.queryItems = [
-                URLQueryItem(name: "aid", value: aid),
-                URLQueryItem(name: "iid", value: iid),
-                URLQueryItem(name: "version_code", value: "30020100"),
-            ]
-        }
-        guard var url = comps?.url else { throw QishuiError.message("汽水歌单地址构造失败") }
+    private struct QishuiPlaylistPage {
+        let playlists: [Playlist]
+        let hasMore: Bool
+        let nextCursor: String
+        let rawCount: Int
+    }
 
+    private func fetchUserPlaylists(cookieHeader: String, cursor: String) async throws -> QishuiPlaylistPage {
+        var components = URLComponents(string: apiBase + "/luna/pc/me/playlist")
+        components?.queryItems = [
+            URLQueryItem(name: "aid", value: aid),
+            URLQueryItem(name: "iid", value: Self.fixedPCIid),
+            URLQueryItem(name: "version_code", value: "30020100"),
+            URLQueryItem(name: "cursor", value: cursor),
+            URLQueryItem(name: "count", value: "50"),
+        ]
+        guard let url = components?.url else { throw QishuiError.message("汽水歌单地址构造失败") }
         var request = URLRequest(url: url)
         request.httpMethod = "GET"
-        // 与 qishui-api 对齐：默认档只用官方 PC UA、不带签名头；其余档才带签名头
-        var headers: [String: String] = [
-            "User-Agent": mode == .qishuiDefault ? Self.pcUAOld : pcUA,
-            "Accept": "application/json",
-            "Content-Type": "application/json; charset=utf-8",
-        ]
-        if mode == .signed {
-            // 走 SodaM 签名服务：逐请求生成 X-Helios / X-Medusa（失败则退化到静态头）
-            let ts = Int64(Date().timeIntervalSince1970 * 1000)
-            var signHeaders = headers
-            if !cookieHeader.isEmpty { signHeaders["Cookie"] = cookieHeader }
-            if let signature = await QishuiSigner.shared.sign(url: url.absoluteString, method: "GET",
-                                                              headers: signHeaders, timestamp: ts) {
-                headers["X-Helios"] = signature.helios
-                headers["X-Medusa"] = signature.medusa
-                if let msToken = signature.msToken, !msToken.isEmpty {
-                    comps?.queryItems?.append(URLQueryItem(name: "msToken", value: msToken))
-                }
-                if let aBogus = signature.aBogus, !aBogus.isEmpty {
-                    comps?.queryItems?.append(URLQueryItem(name: "a_bogus", value: aBogus))
-                }
-                if let rebuilt = comps?.url { url = rebuilt }
-            } else {
-                headers["X-Helios"] = Self.xHelios
-                headers["X-Medusa"] = Self.xMedusa
-            }
-        } else if mode != .qishuiDefault {
-            headers["X-Helios"] = Self.xHelios
-            headers["X-Medusa"] = Self.xMedusa
-        }
-        if !cookieHeader.isEmpty {
-            headers["Cookie"] = cookieHeader
-        }
-        for (key, value) in headers {
-            request.setValue(value, forHTTPHeaderField: key)
-        }
+        request.setValue(Self.pcUAOld, forHTTPHeaderField: "User-Agent")
+        request.setValue("application/json", forHTTPHeaderField: "Accept")
+        request.setValue("application/json; charset=utf-8", forHTTPHeaderField: "Content-Type")
+        if !cookieHeader.isEmpty { request.setValue(cookieHeader, forHTTPHeaderField: "Cookie") }
 
         let (data, response) = try await session.data(for: request)
         guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode) else {
-            throw QishuiError.message("汽水歌单接口 HTTP 异常")
+            let code = (response as? HTTPURLResponse)?.statusCode ?? -1
+            throw QishuiError.message("汽水歌单接口 HTTP \(code)")
         }
-        guard !data.isEmpty else { throw QishuiError.message("汽水歌单接口返回空体") }
-        guard let json = try? JSONSerialization.jsonObject(with: data) else { return [] }
-        if let message = Self.apiStatusMessage(json) {
-            throw QishuiError.message(message)
+        guard !data.isEmpty, let json = try? JSONSerialization.jsonObject(with: data) else {
+            throw QishuiError.message("汽水歌单接口返回了无法识别的数据")
         }
-
+        if let message = Self.apiStatusMessage(json) { throw QishuiError.message(message) }
+        let root = json as? [String: Any] ?? [:]
+        let payload = root["data"] as? [String: Any] ?? root
         let raw = Self.playlistArray(from: json) ?? []
-        let topKeys = (json as? [String: Any])?.keys.sorted().joined(separator: ",") ?? "-"
-        let total = Self.intValue(Self.deepFind(json, keys: ["total_num", "total"]))
-        BeansLogger.shared.log("汽水歌单响应：playlists=\(raw.count) total=\(total) keys=\(topKeys)", level: .debug)
-        return raw.compactMap { Self.playlist(from: $0) }
+        let playlists = raw.compactMap { Self.playlist(from: $0) }
+        let hasMore = Self.intValue(payload["has_more"]) == 1
+        let nextCursor = Self.stringValue(payload["next_cursor"])
+        return QishuiPlaylistPage(playlists: playlists,
+                                  hasMore: hasMore,
+                                  nextCursor: nextCursor,
+                                  rawCount: raw.count)
     }
 
     /// Cookie 组合阶梯：先最小化，再逐步加回
@@ -1293,28 +1240,23 @@ final class QishuiMusicAPI {
     }
 
     private static func parseProfile(_ json: Any, fallbackCookies: [String: String]) -> QishuiUserProfile? {
-        let nickname = stringValue(deepFind(json, keys: ["nickname", "nick_name", "user_name", "display_name"]))
-        let uidRaw = stringValue(deepFind(json, keys: ["user_id", "uid", "uid_str", "sec_uid"]))
-        let avatar = stringValue(deepFind(json, keys: ["avatar_large", "avatar_medium", "avatar_thumb", "avatar_url", "avatar_uri", "avatar"]))
-        let vipType = intValue(deepFind(json, keys: ["vip_type", "vipType", "vip_level"]))
-        let isVip = (deepFind(json, keys: ["is_vip", "is_vip_user", "vip"]) as? Bool) ?? false
-        let svip = (deepFind(json, keys: ["is_svip", "svip"]) as? Bool) ?? false
-
-        var badge: String?
-        if svip {
-            badge = "SVIP"
-        } else if isVip || vipType > 0 {
-            badge = vipType >= 2 ? "SVIP" : "VIP"
-        }
-
+        let root = json as? [String: Any] ?? [:]
+        let profile = root["my_info"] as? [String: Any]
+            ?? root["user"] as? [String: Any]
+            ?? root["data"] as? [String: Any]
+            ?? root
+        let nickname = stringValue(profile["nickname"] ?? profile["nick_name"] ?? profile["user_name"] ?? profile["display_name"])
+        let uidRaw = stringValue(profile["id"] ?? profile["user_id"] ?? profile["uid"] ?? profile["uid_str"] ?? profile["sec_uid"])
+        let avatar = stringValue(profile["avatar_large"] ?? profile["avatar_medium"] ?? profile["avatar_thumb"] ?? profile["avatar_url"] ?? profile["avatar_uri"] ?? profile["avatar"])
+        let vipType = intValue(profile["vip_type"] ?? profile["vipType"] ?? profile["vip_level"])
+        let isVip = intValue(profile["is_vip"] ?? profile["is_vip_user"] ?? profile["vip"]) == 1
+        let svip = intValue(profile["is_svip"] ?? profile["svip"]) == 1
+        let badge: String? = svip ? "SVIP" : (isVip || vipType > 0 ? (vipType >= 2 ? "SVIP" : "VIP") : nil)
         let uid = uidRaw.isEmpty ? QishuiMusicAuth.accountID(from: fallbackCookies) : uidRaw
         guard !nickname.isEmpty || !uid.isEmpty else { return nil }
-
-        return QishuiUserProfile(
-            uid: uid,
-            nickname: nickname,
-            avatarURL: avatar.isEmpty ? nil : avatar,
-            vipBadge: badge
-        )
+        return QishuiUserProfile(uid: uid,
+                                 nickname: nickname,
+                                 avatarURL: avatar.isEmpty ? nil : avatar,
+                                 vipBadge: badge)
     }
 }

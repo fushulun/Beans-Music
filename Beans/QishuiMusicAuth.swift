@@ -1,15 +1,8 @@
 import Foundation
+import Security
 import UIKit
 
-/// 汽水音乐（Soda Music，Android 包名 com.luna.music）登录态。
-///
-/// 三条登录通道最终都归一到同一份 Cookie：
-/// 1. 应用内网页登录：WKWebView 打开抖音 / 汽水网页版，用户自己完成登录，App 直接读取 Cookie。
-/// 2. 抖音 passport 扫码登录：sso.douyin.com 下发二维码，确认后回收 sessionid 等登录态。
-/// 3. 手动粘贴 Cookie：电脑浏览器 F12 复制，最稳的兜底通道。
-///
-/// 登录成功后由 `QishuiMusicAPI` 调用 `https://api.qishui.com/luna/pc/me` 换取昵称、头像和会员标识，
-/// 拿不到资料时退化成 Cookie 里解析出的账号信息，不影响登录状态本身。
+/// 汽水音乐账号会话。账号 Cookie 仅保存到系统钥匙串，昵称等非敏感资料仍由 UserDefaults 保存。
 final class QishuiMusicAuth: ObservableObject {
     static let shared = QishuiMusicAuth()
 
@@ -20,18 +13,31 @@ final class QishuiMusicAuth: ObservableObject {
     @Published private(set) var vipBadge: String?
 
     private let defaults = UserDefaults.standard
-    private let cookiesKey = "beans.qishui.cookies.v1"
+    private let legacyCookiesKey = "beans.qishui.cookies.v1"
     private let nicknameKey = "beans.qishui.nickname.v1"
     private let avatarKey = "beans.qishui.avatar.v1"
     private let uidKey = "beans.qishui.uid.v1"
     private let vipKey = "beans.qishui.vip.v1"
+    private let keychainService = "com.beans.app.qishui.account"
+    private let keychainAccount = "session-cookies"
 
-    /// 当前登录态 Cookie，键名保持浏览器里的原样
     private(set) var cookies: [String: String] = [:]
 
+    static let accountCookieNames: Set<String> = [
+        "sessionid", "sessionid_ss", "sid_guard", "sid_tt", "uid_tt", "uid_tt_ss",
+        "ssid_ucp_v1", "sid_ucp_v1", "session_tlb_tag",
+        "passport_csrf_token", "passport_csrf_token_default",
+    ]
+
     private init() {
-        if let saved = defaults.dictionary(forKey: cookiesKey) as? [String: String] {
-            cookies = saved.filter { !$0.value.isEmpty }
+        if let data = Self.readKeychain(service: keychainService, account: keychainAccount),
+           let saved = try? JSONDecoder().decode([String: String].self, from: data) {
+            cookies = Self.accountCookies(saved)
+        } else if let legacy = defaults.dictionary(forKey: legacyCookiesKey) as? [String: String] {
+            // 从旧版本迁移后立即删除 UserDefaults 中的会话凭证。
+            cookies = Self.accountCookies(legacy)
+            persistCookies()
+            defaults.removeObject(forKey: legacyCookiesKey)
         }
         applySnapshot(
             nickname: defaults.string(forKey: nicknameKey) ?? "",
@@ -47,65 +53,59 @@ final class QishuiMusicAuth: ObservableObject {
         return Self.accountID(from: cookies)
     }
 
-    /// 发给 api.qishui.com 的 Cookie 串。登录态相关字段排前面，便于服务端优先级判断。
     var cookieHeader: String {
         let order = [
-            "sessionid", "sessionid_ss", "sid_tt", "sid_guard",
-            "uid_tt", "uid_tt_ss", "sso_uid_tt", "sso_uid_tt_ss",
-            "passport_csrf_token", "passport_auth_status", "passport_auth_status_ss",
-            "sid_ucp_v1", "ssid_ucp_v1", "odin_tt", "ttwid", "d_ticket",
+            "sessionid", "sessionid_ss", "sid_guard", "sid_tt", "uid_tt", "uid_tt_ss",
+            "ssid_ucp_v1", "sid_ucp_v1", "session_tlb_tag",
+            "passport_csrf_token", "passport_csrf_token_default",
         ]
-        var pairs: [String] = []
-        for key in order {
-            guard let value = cookies[key], !value.isEmpty else { continue }
-            pairs.append(key + "=" + value)
-        }
-        for key in cookies.keys.sorted() where !order.contains(key) {
-            guard let value = cookies[key], !value.isEmpty else { continue }
-            pairs.append(key + "=" + value)
-        }
-        return pairs.joined(separator: "; ")
+        return order.compactMap { key in
+            guard let value = cookies[key], !value.isEmpty else { return nil }
+            return key + "=" + value
+        }.joined(separator: "; ")
     }
 
-    // MARK: - 导入 / 更新 / 退出
+    // MARK: - 登录 / 退出
 
-    /// 网页登录、扫码登录、粘贴 Cookie 统一入口。
-    /// 覆盖而不是合并：三个通道拿到的都是同一账号的完整 Cookie，残留会污染下次校验。
-    func importCookies(_ dict: [String: String], nickname: String? = nil, uid: String? = nil) {
-        let filtered = dict.filter { !$0.key.isEmpty && !$0.value.isEmpty }
-        guard !filtered.isEmpty else { return }
+    func importCookies(_ dict: [String: String],
+                       nickname: String? = nil,
+                       avatar: String? = nil,
+                       uid: String? = nil) {
+        let resolvedUID = uid ?? Self.accountID(from: dict)
+        let resolvedNickname = nickname ?? Self.fallbackNickname(dict)
+        let filtered = Self.accountCookies(dict)
+        guard Self.loginValidationMessage(filtered) == nil else { return }
         cookies = filtered
-        defaults.set(filtered, forKey: cookiesKey)
-        let resolvedUID = uid ?? Self.accountID(from: filtered)
-        let resolvedNickname = nickname ?? Self.fallbackNickname(filtered)
-        applySnapshot(
-            nickname: resolvedNickname,
-            avatar: nil,
-            uid: resolvedUID,
-            vip: nil,
-            notify: true
-        )
+        persistCookies()
+        applySnapshot(nickname: resolvedNickname,
+                      avatar: avatar,
+                      uid: resolvedUID,
+                      vip: nil,
+                      notify: true)
         Task { await QishuiMusicAPI.shared.refreshProfile() }
     }
 
-    /// 由 `/luna/pc/me` 回填真实资料；字段为空时保留旧值。
     func updateProfile(nickname: String?, avatar: String?, uid: String?, vipBadge: String?) {
-        var nextNickname = self.nickname
-        var nextAvatar = self.avatarURL
-        var nextUID = self.uid
-        var nextVip = self.vipBadge
-
-        if let nickname, !nickname.isEmpty { nextNickname = nickname }
-        if let avatar, !avatar.isEmpty { nextAvatar = URL(string: avatar) }
-        if let uid, !uid.isEmpty { nextUID = uid }
-        if let vipBadge { nextVip = vipBadge.isEmpty ? nil : vipBadge }
-
-        applySnapshot(nickname: nextNickname, avatar: nextAvatar?.absoluteString, uid: nextUID, vip: nextVip, notify: false)
+        let nextNickname = nickname?.isEmpty == false ? nickname! : self.nickname
+        let nextAvatar = avatar?.isEmpty == false ? URL(string: avatar!) : self.avatarURL
+        let nextUID = uid?.isEmpty == false ? uid! : self.uid
+        let nextVip: String?
+        if let vipBadge {
+            nextVip = vipBadge.isEmpty ? nil : vipBadge
+        } else {
+            nextVip = self.vipBadge
+        }
+        applySnapshot(nickname: nextNickname,
+                      avatar: nextAvatar?.absoluteString,
+                      uid: nextUID,
+                      vip: nextVip,
+                      notify: false)
     }
 
     func logout() {
         cookies = [:]
-        defaults.removeObject(forKey: cookiesKey)
+        Self.deleteKeychain(service: keychainService, account: keychainAccount)
+        defaults.removeObject(forKey: legacyCookiesKey)
         defaults.removeObject(forKey: nicknameKey)
         defaults.removeObject(forKey: avatarKey)
         defaults.removeObject(forKey: uidKey)
@@ -122,47 +122,32 @@ final class QishuiMusicAuth: ObservableObject {
 
     // MARK: - Cookie 解析 / 校验
 
-    /// 网页登录关注的 Cookie 名（WKWebView 读取时按此优先过滤）。
-    /// 抖音与汽水共用 ByteDance passport，登录态字段基本一致。
-    static let webCookieNames: Set<String> = [
-        "sessionid", "sessionid_ss", "sid_tt", "sid_guard",
-        "uid_tt", "uid_tt_ss", "sso_uid_tt", "sso_uid_tt_ss",
-        "passport_csrf_token", "passport_auth_status", "passport_auth_status_ss",
-        "sid_ucp_v1", "ssid_ucp_v1", "odin_tt", "ttwid", "d_ticket",
-        "s_v_web_id", "msToken", "n_mh", "__ac_nonce", "__ac_signature",
-        "LOGIN_STATUS", "UIFID", "UIFID_TEMP", "store-region", "store-region-src",
-        "passport_fe_beating_status",
-    ]
+    static let webCookieNames = accountCookieNames
 
-    /// 判断 Cookie 是否具备登录态：至少要有 sessionid 系凭证。
+    static func accountCookies(_ dict: [String: String]) -> [String: String] {
+        dict.filter { accountCookieNames.contains($0.key) && !$0.value.isEmpty }
+    }
+
     static func loginValidationMessage(_ dict: [String: String]) -> String? {
-        let credentials = ["sessionid", "sessionid_ss", "sid_tt", "sid_guard", "sid_ucp_v1"]
-        guard credentials.contains(where: { !(dict[$0] ?? "").isEmpty }) else {
-            return "未读取到汽水音乐登录凭证（sessionid），请确认网页里已经登录成功"
+        guard ["sessionid", "sessionid_ss"].contains(where: { !(dict[$0] ?? "").isEmpty }) else {
+            return "未读取到汽水音乐登录凭证（sessionid），请确认已经登录成功"
         }
         return nil
     }
 
-    /// 解析浏览器复制出来的完整 Cookie 字符串："a=b; c=d"
     static func parseCookieHeader(_ header: String) -> [String: String] {
-        var dict: [String: String] = [:]
-        for part in header.split(separator: ";") {
-            let kv = part.split(separator: "=", maxSplits: 1, omittingEmptySubsequences: false)
-            guard kv.count == 2 else { continue }
-            let key = kv[0].trimmingCharacters(in: .whitespacesAndNewlines)
-            let value = kv[1].trimmingCharacters(in: .whitespacesAndNewlines)
-            if !key.isEmpty, !value.isEmpty {
-                dict[key] = value
-            }
+        header.split(separator: ";").reduce(into: [:]) { result, part in
+            let pair = part.split(separator: "=", maxSplits: 1, omittingEmptySubsequences: false)
+            guard pair.count == 2 else { return }
+            let key = pair[0].trimmingCharacters(in: .whitespacesAndNewlines)
+            let value = pair[1].trimmingCharacters(in: .whitespacesAndNewlines)
+            if !key.isEmpty && !value.isEmpty { result[key] = value }
         }
-        return dict
     }
 
     static func accountID(from cookies: [String: String]) -> String {
-        for key in ["uid_tt", "uid_tt_ss", "sso_uid_tt", "sso_uid_tt_ss"] {
-            if let value = cookies[key], !value.isEmpty {
-                return value
-            }
+        for key in ["uid_tt", "uid_tt_ss"] {
+            if let value = cookies[key], !value.isEmpty { return value }
         }
         return ""
     }
@@ -175,18 +160,19 @@ final class QishuiMusicAuth: ObservableObject {
         return id.isEmpty ? "汽水音乐用户" : "汽水音乐用户 " + id
     }
 
-    // MARK: - 状态落盘 + 主线程发布
+    // MARK: - 状态发布
 
     private func applySnapshot(nickname: String, avatar: String?, uid: String, vip: String?, notify: Bool) {
         let nextAvatarURL: URL?
         if let avatar, !avatar.isEmpty {
             nextAvatarURL = URL(string: avatar)
+        } else if notify {
+            nextAvatarURL = nil
         } else {
             nextAvatarURL = self.avatarURL
         }
         let nextIsLoggedIn = Self.loginValidationMessage(cookies) == nil
         let nextVip = (vip?.isEmpty ?? true) ? self.vipBadge : vip
-
         updatePublishedState {
             if self.isLoggedIn != nextIsLoggedIn { self.isLoggedIn = nextIsLoggedIn }
             if self.uid != uid { self.uid = uid }
@@ -195,8 +181,8 @@ final class QishuiMusicAuth: ObservableObject {
             if self.vipBadge != nextVip { self.vipBadge = nextVip }
             self.defaults.set(uid, forKey: self.uidKey)
             self.defaults.set(nickname, forKey: self.nicknameKey)
-            if let urlString = nextAvatarURL?.absoluteString {
-                self.defaults.set(urlString, forKey: self.avatarKey)
+            if let value = nextAvatarURL?.absoluteString {
+                self.defaults.set(value, forKey: self.avatarKey)
             } else {
                 self.defaults.removeObject(forKey: self.avatarKey)
             }
@@ -211,12 +197,51 @@ final class QishuiMusicAuth: ObservableObject {
         }
     }
 
-    /// 网络回调可能在非主线程，SwiftUI 观察的属性统一在主线程一次性刷新。
     private func updatePublishedState(_ update: @escaping () -> Void) {
         if Thread.isMainThread {
             update()
         } else {
             DispatchQueue.main.sync(execute: update)
         }
+    }
+
+    // MARK: - 钥匙串
+
+    private func persistCookies() {
+        guard let data = try? JSONEncoder().encode(cookies) else { return }
+        let status = Self.writeKeychain(data: data, service: keychainService, account: keychainAccount)
+        if status != errSecSuccess {
+            BeansLogger.shared.log("汽水账号凭证写入钥匙串失败：\(status)", level: .error)
+        }
+    }
+
+    private static func keychainQuery(service: String, account: String) -> [String: Any] {
+        [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: service,
+            kSecAttrAccount as String: account,
+        ]
+    }
+
+    private static func readKeychain(service: String, account: String) -> Data? {
+        var query = keychainQuery(service: service, account: account)
+        query[kSecReturnData as String] = true
+        query[kSecMatchLimit as String] = kSecMatchLimitOne
+        var result: CFTypeRef?
+        guard SecItemCopyMatching(query as CFDictionary, &result) == errSecSuccess else { return nil }
+        return result as? Data
+    }
+
+    private static func writeKeychain(data: Data, service: String, account: String) -> OSStatus {
+        let query = keychainQuery(service: service, account: account)
+        SecItemDelete(query as CFDictionary)
+        var item = query
+        item[kSecValueData as String] = data
+        item[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
+        return SecItemAdd(item as CFDictionary, nil)
+    }
+
+    private static func deleteKeychain(service: String, account: String) {
+        SecItemDelete(keychainQuery(service: service, account: account) as CFDictionary)
     }
 }

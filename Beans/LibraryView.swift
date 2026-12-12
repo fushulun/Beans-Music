@@ -73,6 +73,7 @@ struct LibraryView: View {
     @State private var navigationPath: [LibraryRoute] = []
     @State private var legacyRoute: LibraryRoute?
     @State private var showCreatePlaylist = false
+    @State private var showQishuiLogin = false
     @State private var newPlaylistName = ""
     @State private var pendingDelete: Playlist?
     @State private var showDeleteConfirm = false
@@ -238,6 +239,10 @@ struct LibraryView: View {
         .onReceive(NotificationCenter.default.publisher(for: .beansQishuiLoginDidUpdate)) { _ in
             source = .qishui
             Task { await loadQishuiPlaylists(force: true) }
+        }
+        .sheet(isPresented: $showQishuiLogin) {
+            QishuiLoginSheet()
+                .environmentObject(theme)
         }
         .sheet(isPresented: $showHistory) {
             HistoryView()
@@ -608,7 +613,20 @@ struct LibraryView: View {
 
     private var qishuiPlaylistsSection: some View {
         VStack(alignment: .leading, spacing: 12) {
-            SectionHeader(title: "我的汽水歌单", trailing: qishuiPlaylists.isEmpty ? nil : "\(qishuiPlaylists.count) 个")
+            SectionHeader(
+                title: "我的汽水歌单",
+                trailing: qishuiAuth.isLoggedIn
+                    ? (qishuiLoading ? "同步中…" : "同步汽水歌单")
+                    : "登录汽水音乐"
+            ) {
+                if qishuiAuth.isLoggedIn {
+                    guard !qishuiLoading else { return }
+                    BeansHaptics.tap()
+                    Task { await syncQishuiPlaylists() }
+                } else {
+                    showQishuiLogin = true
+                }
+            }
             if !qishuiAuth.isLoggedIn {
                 EmptyStateView(icon: "drop.fill", text: "登录汽水音乐后即可同步云端歌单")
             } else if qishuiLoading {
@@ -618,7 +636,7 @@ struct LibraryView: View {
                     Task { await loadQishuiPlaylists(force: true) }
                 }
             } else if qishuiPlaylists.isEmpty {
-                EmptyStateView(icon: "drop.fill", text: "暂未同步到汽水歌单，下拉刷新试试")
+                EmptyStateView(icon: "drop.fill", text: "暂无汽水歌单，可点击上方“同步汽水歌单”重新获取")
             } else {
                 VStack(spacing: 0) {
                     ForEach(orderedQishuiPlaylists) { playlist in
@@ -850,11 +868,9 @@ struct LibraryView: View {
         do {
             let list = try await QishuiMusicAPI.shared.userPlaylists()
             qishuiError = nil
-            if !list.isEmpty {
-                qishuiPlaylists = list
-                qishuiSavedAt = Date()
-                cache.savePlaylists(list, source: .qishui, accountID: qishuiCacheAccountID)
-            }
+            qishuiPlaylists = list
+            qishuiSavedAt = Date()
+            cache.savePlaylists(list, source: .qishui, accountID: qishuiCacheAccountID)
         } catch {
             BeansLogger.shared.log("汽水歌单同步失败：\(error.localizedDescription)", level: .error)
             if qishuiPlaylists.isEmpty {
@@ -863,6 +879,15 @@ struct LibraryView: View {
             }
         }
         qishuiLoading = false
+    }
+
+    private func syncQishuiPlaylists() async {
+        await loadQishuiPlaylists(force: true)
+        if let qishuiError {
+            ToastCenter.shared.show("汽水歌单同步失败：" + qishuiError)
+        } else {
+            ToastCenter.shared.show("汽水歌单已同步，共 \(qishuiPlaylists.count) 个")
+        }
     }
 
     private func fillQQPlaylistCovers(_ list: [Playlist]) async {

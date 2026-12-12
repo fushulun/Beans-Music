@@ -8,7 +8,7 @@ struct QishuiLoginSheet: View {
     @EnvironmentObject private var theme: ThemeStore
     @Environment(\.dismiss) private var dismiss
 
-    @State private var mode: QishuiLoginMode = .web
+    @State private var mode: QishuiLoginMode = .qr
 
     enum QishuiLoginMode: String, CaseIterable, Identifiable {
         case web = "网页登录"
@@ -133,22 +133,31 @@ struct QishuiWebLoginPanel: View {
 
     private func syncNow() {
         syncing = true
-        message = ""
-        readCookies { dict in
-            let issue = QishuiMusicAuth.loginValidationMessage(dict)
-            guard issue == nil else {
+        message = "正在校验汽水账号…"
+        Task {
+            let dict: [String: String] = await withCheckedContinuation { continuation in
+                readCookies { continuation.resume(returning: $0) }
+            }
+            if let issue = QishuiMusicAuth.loginValidationMessage(dict) {
                 syncing = false
-                message = issue ?? "未读取到登录态"
+                message = issue
                 return
             }
-            QishuiMusicAuth.shared.importCookies(dict)
+            guard let profile = await QishuiMusicAPI.shared.validate(cookies: dict) else {
+                syncing = false
+                message = "这份网页会话不能用于汽水账号，请改用汽水 App 扫码登录"
+                return
+            }
+            QishuiMusicAuth.shared.importCookies(dict,
+                                                 nickname: profile.nickname,
+                                                 avatar: profile.avatarURL,
+                                                 uid: profile.uid)
             syncing = false
-            message = "✓ 汽水音乐登录态已保存，正在拉取账号资料…"
+            message = "✓ 汽水音乐登录成功"
             BeansHaptics.success()
             ToastCenter.shared.show("汽水音乐已登录")
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.8) {
-                onSuccess()
-            }
+            try? await Task.sleep(nanoseconds: 800_000_000)
+            onSuccess()
         }
     }
 
@@ -173,9 +182,10 @@ struct QishuiWebLoginPanel: View {
 
 struct QishuiQRLoginPanel: View {
     @EnvironmentObject private var theme: ThemeStore
+    @ObservedObject private var passport = QishuiPassportWeb.shared
     @State private var qr: QishuiMusicAPI.QRLogin?
     @State private var status: QRStatus = .loading
-    @State private var timer: Timer?
+    @State private var loginTask: Task<Void, Never>?
     let onSuccess: () -> Void
 
     var body: some View {
@@ -190,7 +200,7 @@ struct QishuiQRLoginPanel: View {
 
             statusView
 
-            Text("汽水这套二维码是「设备验证」用途（uc_sdk=scan-auth），不是登录鉴权，扫了通常不会产生登录态。想同步歌单请用「粘贴 Cookie」导入汽水客户端会话。")
+            Text("请使用已登录的汽水音乐 App 扫码并确认。若平台要求安全验证，请在弹出的官方页面完成后继续登录。")
                 .font(BeansFont.appFont(11))
                 .foregroundStyle(Color.beansComment)
                 .multilineTextAlignment(.center)
@@ -199,21 +209,40 @@ struct QishuiQRLoginPanel: View {
             Spacer(minLength: 0)
         }
         .onAppear { startLogin() }
-        .onDisappear { timer?.invalidate() }
+        .onDisappear {
+            loginTask?.cancel()
+            Task { await QishuiPassportWeb.shared.cancelLogin() }
+        }
+        .sheet(isPresented: Binding(
+            get: { passport.verificationWebView != nil },
+            set: { if !$0 { passport.cancelVerification() } }
+        )) {
+            if let verificationWebView = passport.verificationWebView {
+                NavigationView {
+                    QishuiSecurityVerificationWebView(webView: verificationWebView)
+                        .navigationBarTitleDisplayMode(.inline)
+                        .toolbar {
+                            ToolbarItem(placement: .cancellationAction) {
+                                Button("取消") { passport.cancelVerification() }
+                            }
+                        }
+                }
+            }
+        }
     }
 
     @ViewBuilder
     private var qrArea: some View {
         ZStack {
             if let qr {
-                if let imageData = qr.imageData, let image = UIImage(data: imageData) {
+                if !qr.scanURL.isEmpty {
+                    QRCodeView(text: qr.scanURL, size: 210)
+                } else if let imageData = qr.imageData, let image = UIImage(data: imageData) {
                     Image(uiImage: image)
                         .interpolation(.none)
                         .resizable()
                         .scaledToFit()
                         .frame(width: 210, height: 210)
-                } else {
-                    QRCodeView(text: qr.scanURL, size: 210)
                 }
             } else {
                 ProgressView().tint(Color.beansAmber)
@@ -243,7 +272,7 @@ struct QishuiQRLoginPanel: View {
             case .loading:
                 Text("正在生成二维码…")
             case .waiting:
-                Label("请使用抖音 App 扫码", systemImage: "qrcode.viewfinder")
+                Label("请使用汽水音乐 App 扫码", systemImage: "qrcode.viewfinder")
             case .scanned:
                 Label("已扫码，请在手机上确认登录", systemImage: "checkmark.circle")
             case .success:
@@ -272,36 +301,37 @@ struct QishuiQRLoginPanel: View {
     }
 
     private func startLogin() {
-        timer?.invalidate()
-        timer = nil
+        loginTask?.cancel()
         status = .loading
         qr = nil
-        Task {
+        loginTask = Task { @MainActor in
             do {
-                let fresh = try await QishuiMusicAPI.shared.fetchQRCode()
-                await MainActor.run {
-                    qr = fresh
-                    status = .waiting
-                    startPolling(fresh)
+                let login = try await QishuiMusicAPI.shared.fetchQRCode()
+                qr = login
+                status = .waiting
+                while !Task.isCancelled {
+                    if login.channel == .passport,
+                       await QishuiPassportWeb.shared.isExpired(token: login.token) {
+                        handle(.expired)
+                        return
+                    }
+                    let state = try await QishuiMusicAPI.shared.pollQR(
+                        token: login.token,
+                        channel: login.channel,
+                        cookies: login.cookies
+                    )
+                    handle(state)
+                    switch state {
+                    case .waiting, .scanned:
+                        try await Task.sleep(nanoseconds: 2_000_000_000)
+                    case .expired, .success, .error:
+                        return
+                    }
                 }
+            } catch is CancellationError {
+                return
             } catch {
-                await MainActor.run { status = .error(error.localizedDescription) }
-            }
-        }
-    }
-
-    private func startPolling(_ login: QishuiMusicAPI.QRLogin) {
-        let token = login.token
-        let channel = login.channel
-        let cookies = login.cookies
-        timer = Timer.scheduledTimer(withTimeInterval: 2, repeats: true) { _ in
-            Task {
-                do {
-                    let state = try await QishuiMusicAPI.shared.pollQR(token: token, channel: channel, cookies: cookies)
-                    await MainActor.run { handle(state) }
-                } catch {
-                    BeansLogger.shared.log("汽水轮询失败：\(error.localizedDescription)", level: .debug)
-                }
+                status = .error(error.localizedDescription)
             }
         }
     }
@@ -309,20 +339,17 @@ struct QishuiQRLoginPanel: View {
     private func handle(_ state: QishuiMusicAPI.QRState) {
         switch state {
         case .waiting:
-            if status == .scanned { status = .waiting }
+            break
         case .scanned:
             status = .scanned
         case .expired:
-            timer?.invalidate()
-            timer = nil
             status = .expired
         case .success(let name):
-            timer?.invalidate()
-            timer = nil
             status = .success
             BeansHaptics.success()
             ToastCenter.shared.show("汽水音乐已登录：" + name)
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.8) {
+            Task { @MainActor in
+                try? await Task.sleep(nanoseconds: 800_000_000)
                 onSuccess()
             }
         case .error(let text):
@@ -337,12 +364,13 @@ struct QishuiCookieImportPanel: View {
     @EnvironmentObject private var theme: ThemeStore
     @State private var cookieText = ""
     @State private var message = ""
+    @State private var importing = false
     let onSuccess: () -> Void
 
     var body: some View {
         let _ = theme.accent
         VStack(spacing: 12) {
-            Text("在汽水音乐 PC 客户端（或安卓 App 抓包）里登录后，复制请求头里的整段 Cookie（含 sessionid）粘贴到下方。这是目前唯一能拿到汽水会话的方式。")
+            Text("扫码失败时，可从汽水音乐 PC 客户端登录后的请求头复制完整 Cookie（含 sessionid）。凭证只用于官方接口校验，并保存到系统钥匙串。")
                 .font(BeansFont.appFont(12))
                 .foregroundStyle(Color.beansComment)
                 .multilineTextAlignment(.center)
@@ -368,7 +396,7 @@ struct QishuiCookieImportPanel: View {
             Button {
                 importCookie()
             } label: {
-                Label("导入 Cookie", systemImage: "arrow.down.doc")
+                Label(importing ? "正在校验…" : "导入 Cookie", systemImage: "arrow.down.doc")
                     .font(BeansFont.appFont(14, .semibold))
                     .foregroundStyle(Color.white)
                     .frame(maxWidth: .infinity)
@@ -376,6 +404,7 @@ struct QishuiCookieImportPanel: View {
                     .background(Color.beansAmber, in: Capsule())
             }
             .buttonStyle(GlassPressButtonStyle(scale: 0.96))
+            .disabled(importing)
             .padding(.horizontal, 20)
 
             Spacer(minLength: 8)
@@ -389,11 +418,23 @@ struct QishuiCookieImportPanel: View {
             message = "Cookie 里没有 sessionid，请确认复制的是登录成功后的完整 Cookie"
             return
         }
-        QishuiMusicAuth.shared.importCookies(dict)
-        message = "✓ 汽水音乐登录成功"
-        BeansHaptics.success()
-        ToastCenter.shared.show("汽水音乐登录成功")
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.8) {
+        importing = true
+        message = "正在校验汽水账号…"
+        Task { @MainActor in
+            guard let profile = await QishuiMusicAPI.shared.validate(cookies: dict) else {
+                importing = false
+                message = "Cookie 已失效或不属于汽水账号，请重新复制"
+                return
+            }
+            QishuiMusicAuth.shared.importCookies(dict,
+                                                 nickname: profile.nickname,
+                                                 avatar: profile.avatarURL,
+                                                 uid: profile.uid)
+            importing = false
+            message = "✓ 汽水音乐登录成功"
+            BeansHaptics.success()
+            ToastCenter.shared.show("汽水音乐登录成功")
+            try? await Task.sleep(nanoseconds: 800_000_000)
             onSuccess()
         }
     }
@@ -436,5 +477,24 @@ struct QishuiWebView: UIViewRepresentable {
         func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
             onLoaded()
         }
+    }
+}
+
+/// 复用 Passport 自己的 WebKit 会话，安全验证 Cookie 不进入系统浏览器。
+struct QishuiSecurityVerificationWebView: UIViewRepresentable {
+    let webView: WKWebView
+
+    func makeUIView(context: Context) -> WKWebView {
+        webView.allowsLinkPreview = false
+        webView.backgroundColor = .systemBackground
+        webView.isOpaque = true
+        return webView
+    }
+
+    func updateUIView(_ uiView: WKWebView, context: Context) {}
+
+    static func dismantleUIView(_ uiView: WKWebView, coordinator: ()) {
+        uiView.backgroundColor = .clear
+        uiView.isOpaque = false
     }
 }
