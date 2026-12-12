@@ -91,14 +91,7 @@ final class QishuiPassportWeb {
 
     private func callJS(_ body: String, arguments: [String: Any] = [:]) async throws -> Any? {
         guard let webView else { throw QishuiError.message("Passport 页面未就绪") }
-        return try await withCheckedThrowingContinuation { continuation in
-            webView.callAsyncJavaScript(body, arguments: arguments, in: nil, contentWorld: .page) { result in
-                switch result {
-                case .success(let value): continuation.resume(returning: value)
-                case .failure(let error): continuation.resume(throwing: error)
-                }
-            }
-        }
+        return try await webView.callAsyncJavaScript(body, arguments: arguments, in: nil, contentWorld: .page)
     }
 
     // MARK: - 取码 / 轮询

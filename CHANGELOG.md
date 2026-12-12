@@ -1,5 +1,11 @@
 # Beans Music 更新日志
 
+## 1.6.28
+
+### 修复
+
+- 修正 `callAsyncJavaScript` 调用方式（改用 async 版本，去掉多余的 completion 闭包），修复编译失败。
+
 ## 1.6.27
 
 ### 新增与优化
