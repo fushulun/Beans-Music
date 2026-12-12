@@ -293,13 +293,14 @@ struct QishuiQRLoginPanel: View {
     private func startPolling(_ login: QishuiMusicAPI.QRLogin) {
         let token = login.token
         let channel = login.channel
+        let cookies = login.cookies
         timer = Timer.scheduledTimer(withTimeInterval: 2, repeats: true) { _ in
             Task {
                 do {
-                    let state = try await QishuiMusicAPI.shared.pollQR(token: token, channel: channel)
+                    let state = try await QishuiMusicAPI.shared.pollQR(token: token, channel: channel, cookies: cookies)
                     await MainActor.run { handle(state) }
                 } catch {
-                    // 网络抖动：跳过本轮，等下一次轮询
+                    BeansLogger.shared.log("汽水轮询失败：\(error.localizedDescription)", level: .debug)
                 }
             }
         }

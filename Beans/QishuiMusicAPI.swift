@@ -41,6 +41,8 @@ final class QishuiMusicAPI {
         let imageData: Data?
         let scanURL: String
         var channel: QRChannel = .douyin
+        /// 获取二维码时服务端下发的 Cookie，轮询时要原样带回
+        var cookies: String = ""
     }
 
     enum QRState: Equatable {
@@ -181,8 +183,15 @@ final class QishuiMusicAPI {
 
     func fetchQRCode() async throws -> QRLogin {
         // 先走汽水 PC passport（aid 386088），拿到的 sessionid 才能过 /luna/pc 的鉴权
-        if let qr = try? await fetchQishuiQRCode() { return qr }
+        do {
+            let qr = try await fetchQishuiQRCode()
+            BeansLogger.shared.log("汽水二维码通道：汽水 passport 成功", level: .info)
+            return qr
+        } catch {
+            BeansLogger.shared.log("汽水二维码通道失败：\(error.localizedDescription)，回退抖音通道", level: .warn)
+        }
         let qr = try await fetchDouyinQRCode()
+        BeansLogger.shared.log("汽水二维码通道：抖音 passport 成功", level: .info)
         return qr
     }
 
@@ -193,6 +202,7 @@ final class QishuiMusicAPI {
             URLQueryItem(name: "passport_jssdk_type", value: "normal"),
             URLQueryItem(name: "is_from_ttaccountsdk", value: "1"),
             URLQueryItem(name: "aid", value: aid),
+            URLQueryItem(name: "iid", value: iid),
             URLQueryItem(name: "next", value: apiBase),
             URLQueryItem(name: "need_logo", value: "false"),
             URLQueryItem(name: "need_short_url", value: "false"),
@@ -210,12 +220,14 @@ final class QishuiMusicAPI {
             throw QishuiError.message("汽水二维码接口返回异常")
         }
         guard let json = try? JSONSerialization.jsonObject(with: data) else {
+            let text = String(data: data, encoding: .utf8) ?? ""
+            BeansLogger.shared.log("汽水二维码返回非 JSON：\(text.prefix(80))", level: .error)
             throw QishuiError.message("汽水二维码数据解析失败")
         }
 
         let token = Self.stringValue(Self.deepFind(json, keys: ["token", "qrcode_token", "key"]))
+        let cookies = Self.parseSetCookieHeader(http.value(forHTTPHeaderField: "Set-Cookie") ?? "")
         var imageData: Data?
-        let scanURL = Self.stringValue(Self.deepFind(json, keys: ["qrcode_index_url", "login_url", "scan_url"]))
         if let raw = Self.deepFind(json, keys: ["qrcode", "qrcode_image", "image"]) as? String {
             if raw.hasPrefix("http"), let imageURL = URL(string: raw),
                let (imageBytes, _) = try? await redirectSession.data(from: imageURL) {
@@ -224,10 +236,37 @@ final class QishuiMusicAPI {
                 imageData = Self.decodeBase64Image(raw)
             }
         }
-        guard !token.isEmpty, imageData != nil || !scanURL.isEmpty else {
-            throw QishuiError.message("汽水二维码生成失败")
+        BeansLogger.shared.log(
+            "汽水二维码：token=\(token.isEmpty ? "无" : String(token.prefix(8)) + "…") 图片=\(imageData?.count ?? 0)字节 cookie=\(cookies.isEmpty ? "无" : "有")",
+            level: .info
+        )
+        guard !token.isEmpty else { throw QishuiError.message("汽水二维码缺少 token") }
+        guard let imageData, !imageData.isEmpty else {
+            throw QishuiError.message("汽水二维码图片解码失败")
         }
-        return QRLogin(token: token, imageData: imageData, scanURL: scanURL, channel: .qishui)
+        return QRLogin(
+            token: token,
+            imageData: imageData,
+            scanURL: Self.stringValue(Self.deepFind(json, keys: ["qrcode_index_url", "login_url"])),
+            channel: .qishui,
+            cookies: cookies
+        )
+    }
+
+    /// 把 Set-Cookie 头粗略还原成 Cookie 串（Expires 里的逗号会把多条粘在一起）
+    private static func parseSetCookieHeader(_ raw: String) -> String {
+        guard !raw.isEmpty else { return "" }
+        var pairs: [String] = []
+        for fragment in raw.components(separatedBy: ",") {
+            let head = fragment.split(separator: ";").first.map(String.init) ?? ""
+            let kv = head.split(separator: "=", maxSplits: 1, omittingEmptySubsequences: false)
+            guard kv.count == 2 else { continue }
+            let name = kv[0].trimmingCharacters(in: .whitespaces)
+            let value = kv[1].trimmingCharacters(in: .whitespaces)
+            guard !name.isEmpty, !value.isEmpty, !name.contains(" ") else { continue }
+            pairs.append(name + "=" + value)
+        }
+        return pairs.joined(separator: "; ")
     }
 
     private func fetchDouyinQRCode() async throws -> QRLogin {
@@ -253,7 +292,9 @@ final class QishuiMusicAPI {
             throw QishuiError.message("二维码接口返回异常")
         }
         guard let json = try? JSONSerialization.jsonObject(with: data) else {
-            throw QishuiError.message("二维码数据解析失败")
+            let text = String(data: data, encoding: .utf8) ?? ""
+            BeansLogger.shared.log("抖音二维码返回网页/非 JSON：\(text.prefix(60))", level: .error)
+            throw QishuiError.message("抖音二维码接口被风控拦截，请改用汽水通道扫码")
         }
 
         let token = Self.stringValue(Self.deepFind(json, keys: ["token", "qrcode_token", "key"]))
@@ -268,14 +309,14 @@ final class QishuiMusicAPI {
         return QRLogin(token: token, imageData: imageData, scanURL: scanURL)
     }
 
-    func pollQR(token: String, channel: QRChannel = .douyin) async throws -> QRState {
+    func pollQR(token: String, channel: QRChannel = .douyin, cookies: String = "") async throws -> QRState {
         switch channel {
-        case .qishui: return try await pollQishuiQR(token: token)
+        case .qishui: return try await pollQishuiQR(token: token, cookies: cookies)
         case .douyin: return try await pollDouyinQR(token: token)
         }
     }
 
-    private func pollQishuiQR(token: String) async throws -> QRState {
+    private func pollQishuiQR(token: String, cookies: String) async throws -> QRState {
         var comps = URLComponents(string: apiBase + "/passport/web/check_qrconnect/")
         comps?.queryItems = [
             URLQueryItem(name: "passport_jssdk_version", value: "2.4.13"),
@@ -290,6 +331,9 @@ final class QishuiMusicAPI {
         request.httpMethod = "POST"
         request.setValue(browserUA, forHTTPHeaderField: "User-Agent")
         request.setValue("application/x-www-form-urlencoded", forHTTPHeaderField: "Content-Type")
+        if !cookies.isEmpty {
+            request.setValue(cookies, forHTTPHeaderField: "Cookie")
+        }
         request.httpBody = Self.formBody([
             "need_logo": "false",
             "need_short_url": "false",
@@ -301,9 +345,14 @@ final class QishuiMusicAPI {
 
         let (data, response) = try await redirectSession.data(for: request)
         guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode) else {
+            BeansLogger.shared.log("汽水轮询 HTTP 异常：\((response as? HTTPURLResponse)?.statusCode ?? -1)", level: .warn)
             return .waiting
         }
-        guard let json = try? JSONSerialization.jsonObject(with: data) else { return .waiting }
+        guard let json = try? JSONSerialization.jsonObject(with: data) else {
+            let text = String(data: data, encoding: .utf8) ?? ""
+            BeansLogger.shared.log("汽水轮询返回非 JSON：\(text.prefix(80))", level: .warn)
+            return .waiting
+        }
 
         // 汽水 passport 的 status 是字符串：new / scanning / confirmed / expired / refused
         let rawStatus = Self.deepFind(json, keys: ["status", "qr_status", "state"])
