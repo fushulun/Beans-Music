@@ -687,17 +687,17 @@ struct LibraryView: View {
             Button("导入") { importQishuiPlaylist() }
             Button("取消", role: .cancel) {}
         } message: {
-            Text("在汽水音乐 App 里分享歌单，复制链接粘贴到这里即可（无需登录）")
+            Text("汽水音乐 App 打开歌单 → 分享 → 复制链接，粘贴完整链接或短链（会自动解析 playlist_id）")
         }
     }
 
     private func importQishuiPlaylist() {
         let text = qishuiImportLink
-        guard let id = QishuiMusicAPI.playlistID(from: text) else {
-            ToastCenter.shared.show("链接里没找到 playlist_id")
-            return
-        }
         Task {
+            guard let id = await QishuiMusicAPI.shared.resolvePlaylistID(from: text) else {
+                ToastCenter.shared.show("链接里没找到 playlist_id，请复制歌单分享链接（含 playlist_id）")
+                return
+            }
             guard let meta = await QishuiMusicAPI.shared.playlistMeta(playlistID: id) else {
                 ToastCenter.shared.show("导入失败：歌单不存在或链接无效")
                 return

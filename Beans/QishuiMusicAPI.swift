@@ -514,7 +514,42 @@ final class QishuiMusicAPI {
 
     // MARK: - 分享页导入（免签，不需要登录）
 
-    /// 从分享链接/纯数字里取 playlist_id
+    /// 支持短链：请求一次跟随跳转，从最终 URL / 页面里抽 playlist_id
+    func resolvePlaylistID(from text: String) async -> Int? {
+        if let id = Self.playlistID(from: text) { return id }
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let url = URL(string: trimmed),
+              let scheme = url.scheme?.lowercased(),
+              scheme == "http" || scheme == "https" else { return nil }
+
+        var request = URLRequest(url: url)
+        request.timeoutInterval = 20
+        request.setValue(Self.mobileUA, forHTTPHeaderField: "User-Agent")
+        request.setValue("text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8", forHTTPHeaderField: "Accept")
+
+        guard let (data, response) = try? await session.data(for: request) else { return nil }
+        if let finalURL = response.url?.absoluteString, let id = Self.playlistID(from: finalURL) {
+            return id
+        }
+        if let html = String(data: data, encoding: .utf8),
+           let id = Self.strictPlaylistID(from: html) {
+            return id
+        }
+        return nil
+    }
+
+    /// 只认明确字段，避免从 HTML 里误抓到曲目 id
+    private static func strictPlaylistID(from html: String) -> Int? {
+        for marker in ["playlist_id=", "\"playlist_id\":\"", "\"playlistId\":\"", "\"playlistId\":"] {
+            guard let range = html.range(of: marker) else { continue }
+            let rest = html[range.upperBound...]
+            let digits = rest.prefix { $0.isNumber }
+            if let value = Int(digits), value > 0 { return value }
+        }
+        return nil
+    }
+
+    /// 从分享链接/纯数字里取 playlist_id（纯字符串解析，不联网）
     static func playlistID(from text: String) -> Int? {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         if let value = Int(trimmed), value > 0 { return value }

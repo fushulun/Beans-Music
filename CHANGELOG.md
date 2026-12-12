@@ -1,5 +1,13 @@
 # Beans Music 更新日志
 
+## 1.6.22
+
+### 修复与调整
+
+- 导入分享歌单支持短链：`qishui.douyin.com/s/xxx` 会先跟随跳转，再从最终 URL / 页面里抽 `playlist_id`。
+- 页面提取只认 `playlist_id=` / `"playlistId"` 等明确字段，避免误抓曲目 id。
+- 导入失败提示补充正确操作路径（App 内分享 → 复制链接）。
+
 ## 1.6.21
 
 ### 新增与优化
