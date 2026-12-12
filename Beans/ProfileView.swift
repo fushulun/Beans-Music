@@ -887,6 +887,7 @@ struct AccountHubSheet: View {
     @State private var showQQLogin = false
     @State private var showKugouLogin = false
     @State private var showQishuiLogin = false
+    @State private var showQishuiCredential = false
     @State private var confirmNeteaseLogout = false
     @State private var confirmQQLogout = false
     @State private var confirmKugouLogout = false
@@ -915,6 +916,21 @@ struct AccountHubSheet: View {
                         if platformPrefs.isEnabled(SearchProvider.qq) { qqCard }
                         if platformPrefs.isEnabled(SearchProvider.kugou) { kugouCard }
                         qishuiCard
+                        if qishuiAuth.isLoggedIn {
+                            Button {
+                                BeansHaptics.tap()
+                                showQishuiCredential = true
+                            } label: {
+                                Label("粘贴 VIP 解密凭证", systemImage: "lock.open")
+                                    .font(BeansFont.appFont(13, .medium))
+                                    .foregroundStyle(Color.beansAmber)
+                                    .padding(.horizontal, 14)
+                                    .padding(.vertical, 8)
+                                    .background { BeansSurface(shape: Capsule()) }
+                            }
+                            .buttonStyle(GlassPressButtonStyle(scale: 0.96))
+                            .padding(.leading, 4)
+                        }
                         Text(isEnglish ? "Sign in to \(displayPlatformSummary) to sync playlists and improve playback availability" : "\(platformPrefs.summaryText) 登录后可同步歌单并提升可播成功率")
                             .font(BeansFont.appFont(11))
                             .foregroundStyle(Color.beansComment)
@@ -947,6 +963,10 @@ struct AccountHubSheet: View {
         }
         .sheet(isPresented: $showQishuiLogin) {
             QishuiLoginSheet()
+                .environmentObject(theme)
+        }
+        .sheet(isPresented: $showQishuiCredential) {
+            QishuiCredentialSheet()
                 .environmentObject(theme)
         }
         .confirmationDialog("退出网易云登录？", isPresented: $confirmNeteaseLogout, titleVisibility: .visible) {

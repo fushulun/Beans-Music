@@ -1,5 +1,15 @@
 # Beans Music 更新日志
 
+## 1.6.25
+
+### 新增与优化
+
+- 新增「粘贴 VIP 解密凭证」：账号面板 → 粘贴 `track_id + MainPlayUrl + PlayAuth`，本地下载并按 spade 密钥解密，按曲目缓存到 `Caches/qishui-decrypted`，之后播放直接命中。
+
+### 修复与调整
+
+- 实测确认：汽水 `pay` 曲目在分享页/H5 SEO 接口只返回 60 秒试听片段（无 `play_auth`），`/luna/pc/track_v2` 与 `/luna/media-player` 需要官方签名（1000006 / 1000062），纯 Cookie 无法获取加密整曲；因此提供手动凭证导入作为可行路径。
+
 ## 1.6.24
 
 ### 修复与调整
