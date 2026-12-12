@@ -8,6 +8,7 @@ enum LibraryProvider: String, CaseIterable, Identifiable {
     case netease = "网易云音乐"
     case qq = "QQ音乐"
     case kugou = "酷狗音乐"
+    case qishui = "汽水音乐"
 
     var id: String { rawValue }
 
@@ -19,6 +20,8 @@ enum LibraryProvider: String, CaseIterable, Identifiable {
             return LinearGradient(colors: [Color(red: 0.15, green: 0.78, blue: 0.55), Color(red: 0.05, green: 0.58, blue: 0.42)], startPoint: .topLeading, endPoint: .bottomTrailing)
         case .kugou:
             return LinearGradient(colors: [Color(red: 0.12, green: 0.58, blue: 0.95), Color(red: 0.02, green: 0.32, blue: 0.72)], startPoint: .topLeading, endPoint: .bottomTrailing)
+        case .qishui:
+            return LinearGradient(colors: [Color(red: 0.62, green: 0.95, blue: 0.35), Color(red: 0.33, green: 0.78, blue: 0.10)], startPoint: .topLeading, endPoint: .bottomTrailing)
         }
     }
 
@@ -27,6 +30,7 @@ enum LibraryProvider: String, CaseIterable, Identifiable {
         case .netease: return "cloud.fill"
         case .qq: return "play.rectangle.fill"
         case .kugou: return "music.note"
+        case .qishui: return "drop.fill"
         }
     }
 
@@ -35,6 +39,7 @@ enum LibraryProvider: String, CaseIterable, Identifiable {
         case .netease: return "BrandNetease"
         case .qq: return "BrandQQ"
         case .kugou: return "BrandKugou"
+        case .qishui: return nil
         }
     }
 }
@@ -45,6 +50,7 @@ private extension LibraryProvider {
         case .netease: return .netease
         case .qq: return .qq
         case .kugou: return .kugou
+        case .qishui: return .qishui
         }
     }
 }
@@ -56,6 +62,7 @@ struct LibraryView: View {
     @EnvironmentObject private var favorites: FavoritesStore
     @ObservedObject private var qqAuth = QQMusicAuth.shared
     @ObservedObject private var kugouAuth = KugouMusicAuth.shared
+    @ObservedObject private var qishuiAuth = QishuiMusicAuth.shared
     @ObservedObject private var platformPrefs = PlatformPreferenceStore.shared
 
     @State private var showHistory = false
@@ -78,6 +85,9 @@ struct LibraryView: View {
     @State private var kugouPlaylists: [Playlist] = []
     @State private var kugouLoading = false
     @State private var kugouSavedAt = Date.distantPast
+    @State private var qishuiPlaylists: [Playlist] = []
+    @State private var qishuiLoading = false
+    @State private var qishuiSavedAt = Date.distantPast
     @AppStorage("beans.uiStyle") private var uiStyleRaw = BeansUIStyle.liquid.rawValue
     private var libraryProviders: [LibraryProvider] { platformPrefs.enabledLibraryProviders }
 
@@ -93,6 +103,10 @@ struct LibraryView: View {
         SyncedPlaylistOrderStore.shared.ordered(kugouPlaylists, source: .kugou)
     }
 
+    private var orderedQishuiPlaylists: [Playlist] {
+        SyncedPlaylistOrderStore.shared.ordered(qishuiPlaylists, source: .qishui)
+    }
+
     private var qqCacheAccountID: String {
         let raw = qqAuth.rawUin
         return raw.isEmpty ? qqAuth.playlistUin : raw
@@ -102,6 +116,10 @@ struct LibraryView: View {
         kugouAuth.userId
     }
 
+    private var qishuiCacheAccountID: String {
+        qishuiAuth.accountID
+    }
+
     private var syncedPlaylistBinding: Binding<[Playlist]> {
         Binding(
             get: {
@@ -109,6 +127,7 @@ struct LibraryView: View {
                 case .netease: return orderedNeteasePlaylists
                 case .qq: return orderedQQPlaylists
                 case .kugou: return orderedKugouPlaylists
+                case .qishui: return orderedQishuiPlaylists
                 }
             },
             set: { value in
@@ -116,6 +135,7 @@ struct LibraryView: View {
                 case .netease: auth.playlists = value
                 case .qq: qqPlaylists = value
                 case .kugou: kugouPlaylists = value
+                case .qishui: qishuiPlaylists = value
                 }
                 SyncedPlaylistOrderStore.shared.save(value, source: source.songSource)
             }
@@ -166,6 +186,7 @@ struct LibraryView: View {
                             case .netease: playlistsSection
                             case .qq: qqSection
                             case .kugou: kugouSection
+                            case .qishui: qishuiSection
                             }
                         case "最近播放":
                             historySection
@@ -212,6 +233,10 @@ struct LibraryView: View {
             guard platformPrefs.isEnabled(SearchProvider.kugou) else { return }
             source = .kugou
             Task { await loadKugouPlaylists(force: true) }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: .beansQishuiLoginDidUpdate)) { _ in
+            source = .qishui
+            Task { await loadQishuiPlaylists(force: true) }
         }
         .sheet(isPresented: $showHistory) {
             HistoryView()
@@ -334,6 +359,7 @@ struct LibraryView: View {
         case .netease: return beansLocalized("网易云音乐歌单", "NetEase Cloud Music Playlists")
         case .qq: return "QQ 音乐收藏与歌单"
         case .kugou: return "酷狗云端歌单"
+        case .qishui: return "汽水音乐云端歌单"
         }
     }
 
@@ -553,6 +579,8 @@ struct LibraryView: View {
             await loadQQPlaylists(force: force)
         case .kugou:
             await loadKugouPlaylists(force: force)
+        case .qishui:
+            await loadQishuiPlaylists(force: force)
         }
     }
 
@@ -567,6 +595,62 @@ struct LibraryView: View {
     private var kugouSection: some View {
         VStack(alignment: .leading, spacing: 24) {
             kugouPlaylistsSection
+        }
+    }
+
+    /// 汽水音乐模式整体内容：只保留同步歌单
+    private var qishuiSection: some View {
+        VStack(alignment: .leading, spacing: 24) {
+            qishuiPlaylistsSection
+        }
+    }
+
+    private var qishuiPlaylistsSection: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            SectionHeader(title: "我的汽水歌单", trailing: qishuiAuth.isLoggedIn ? "\(qishuiPlaylists.count) 个" : nil)
+            if !qishuiAuth.isLoggedIn {
+                EmptyStateView(icon: "drop.fill", text: "登录汽水音乐后即可同步云端歌单")
+            } else if qishuiLoading {
+                LoadingStateView()
+            } else if qishuiPlaylists.isEmpty {
+                EmptyStateView(icon: "drop.fill", text: "暂未同步到汽水歌单，下拉刷新试试")
+            } else {
+                VStack(spacing: 0) {
+                    ForEach(orderedQishuiPlaylists) { playlist in
+                        Button {
+                            openRoute(LibraryRoute.playlist(playlist))
+                        } label: {
+                            HStack(spacing: 12) {
+                                CoverImage(url: playlist.coverURL, size: 56, cornerRadius: 12)
+                                VStack(alignment: .leading, spacing: 3) {
+                                    Text(playlist.name)
+                                        .font(BeansFont.appFont(15, .medium))
+                                        .foregroundStyle(Color.beansLabel)
+                                        .lineLimit(1)
+                                    Text(beansSongCountText(playlist.trackCount))
+                                        .font(BeansFont.appFont(12))
+                                        .foregroundStyle(Color.beansComment)
+                                }
+                                Spacer(minLength: 8)
+                                Image(systemName: "chevron.right")
+                                    .font(.system(size: 12, weight: .semibold))
+                                    .foregroundStyle(Color.beansComment.opacity(0.6))
+                            }
+                            .padding(.horizontal, 14)
+                            .padding(.vertical, 10)
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        Divider().overlay(Color.beansComment.opacity(0.12))
+                    }
+                }
+                .padding(.vertical, 6)
+                .background {
+                    BeansGlass(shape: RoundedRectangle(cornerRadius: 22, style: .continuous))
+                }
+                .clipShape(RoundedRectangle(cornerRadius: 22, style: .continuous))
+                .beansCardShadow(radius: 8, y: 3)
+            }
         }
     }
 
@@ -743,6 +827,34 @@ struct LibraryView: View {
         kugouLoading = false
     }
 
+    private func loadQishuiPlaylists(force: Bool = false) async {
+        guard qishuiAuth.isLoggedIn else {
+            qishuiPlaylists = []
+            qishuiLoading = false
+            return
+        }
+        let cache = SyncedPlaylistCache.shared
+        if qishuiPlaylists.isEmpty,
+           let cached = cache.cachedPlaylists(source: .qishui, accountID: qishuiCacheAccountID) {
+            qishuiPlaylists = cached.playlists
+            qishuiSavedAt = cached.savedAt
+        }
+        if !force, !qishuiPlaylists.isEmpty, Date().timeIntervalSince(qishuiSavedAt) < cache.playlistTTL { return }
+        qishuiLoading = qishuiPlaylists.isEmpty
+        do {
+            let list = try await QishuiMusicAPI.shared.userPlaylists()
+            if !list.isEmpty {
+                qishuiPlaylists = list
+                qishuiSavedAt = Date()
+                cache.savePlaylists(list, source: .qishui, accountID: qishuiCacheAccountID)
+            }
+        } catch {
+            BeansLogger.shared.log("汽水歌单同步失败：\(error.localizedDescription)", level: .error)
+            if qishuiPlaylists.isEmpty { qishuiPlaylists = [] }
+        }
+        qishuiLoading = false
+    }
+
     private func fillQQPlaylistCovers(_ list: [Playlist]) async {
         let missing = list.filter { $0.coverURL == nil }
         guard !missing.isEmpty else { return }
@@ -806,6 +918,8 @@ struct LibraryView: View {
             }
         case .kugou:
             ToastCenter.shared.show("酷狗歌单暂不支持新建")
+        case .qishui:
+            ToastCenter.shared.show("汽水歌单暂不支持新建")
         }
     }
 
@@ -847,6 +961,8 @@ struct LibraryView: View {
             }
         case .kugou:
             ToastCenter.shared.show("酷狗歌单暂不支持删除")
+        case .qishui:
+            ToastCenter.shared.show("汽水歌单暂不支持删除")
         }
     }
 

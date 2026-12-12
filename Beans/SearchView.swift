@@ -980,6 +980,9 @@ struct AlbumDetailView: View {
                         (try? await KugouMusicAPI.shared.searchSongs(keyword: query, limit: 100)) ?? []
                     }
                 )
+            case .qishui:
+                // 汽水暂未接入搜索链路
+                result = []
             }
             if !result.isEmpty {
                 cache.save(result, for: cacheKey)

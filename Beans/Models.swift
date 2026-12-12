@@ -112,6 +112,7 @@ enum ThirdPartyAudioQuality: String, CaseIterable, Identifiable, Sendable {
         case .netease: return supported(providerCode: "wy")
         case .qq: return supported(providerCode: "tx")
         case .kugou: return supported(providerCode: "kg")
+        case .qishui: return [.kb128, .kb320]
         }
     }
 
@@ -143,6 +144,7 @@ enum SongSource: String, Codable, Sendable {
     case netease
     case qq
     case kugou
+    case qishui
 
     /// 兼容旧版本地收藏：未知或已下线来源统一回退为网易云
     init(from decoder: Decoder) throws {
@@ -182,6 +184,7 @@ struct Song: Identifiable, Hashable, Codable {
         switch source {
         case .qq: return "qq-\(id)"
         case .kugou: return "kugou-\(id)"
+        case .qishui: return "qishui-\(id)"
         case .netease: return "netease-\(id)"
         }
     }
@@ -196,6 +199,8 @@ struct Song: Identifiable, Hashable, Codable {
         case .qq:
             return fee != 0
         case .kugou:
+            return fee != 0
+        case .qishui:
             return fee != 0
         }
     }

@@ -196,6 +196,10 @@ final class DownloadManager {
             guard let urlString = try? await KugouMusicAPI.shared.songURL(song: song, quality: quality.beansQuality),
                   let url = URL(string: urlString) else { return nil }
             return ResolvedDownloadURL(url: url, actualQuality: quality, sourceName: nil)
+        } else if song.source == .qishui {
+            guard let urlString = try? await QishuiMusicAPI.shared.trackPlaybackURL(trackID: song.id),
+                  let url = URL(string: urlString) else { return nil }
+            return ResolvedDownloadURL(url: url, actualQuality: quality, sourceName: nil)
         } else {
             let urls = try? await NetEaseAPI.shared.songURLs(ids: [song.id], level: quality.neteaseLevel)
             guard let urlString = urls?[song.id], let url = URL(string: urlString) else { return nil }

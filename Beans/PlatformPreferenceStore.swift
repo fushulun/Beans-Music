@@ -35,9 +35,12 @@ final class PlatformPreferenceStore: ObservableObject {
     }
 
     var enabledLibraryProviders: [LibraryProvider] {
-        enabledSearchProviders.compactMap { provider in
+        var list = enabledSearchProviders.compactMap { provider in
             LibraryProvider(rawValue: provider.rawValue)
         }
+        // 汽水音乐只在音乐库出现（搜索 / 发现暂未接入），固定追加在末尾
+        if !list.contains(.qishui) { list.append(.qishui) }
+        return list
     }
 
     var summaryText: String {
@@ -49,7 +52,8 @@ final class PlatformPreferenceStore: ObservableObject {
     }
 
     func isEnabled(_ provider: LibraryProvider) -> Bool {
-        isEnabled(provider.searchProvider)
+        guard let mapped = provider.searchProvider else { return true }
+        return isEnabled(mapped)
     }
 
     func set(_ provider: SearchProvider, enabled: Bool) {
@@ -124,11 +128,13 @@ final class PlatformPreferenceStore: ObservableObject {
 }
 
 extension LibraryProvider {
-    var searchProvider: SearchProvider {
+    /// 汽水音乐只用于音乐库，没有对应的搜索平台
+    var searchProvider: SearchProvider? {
         switch self {
         case .netease: return .netease
         case .qq: return .qq
         case .kugou: return .kugou
+        case .qishui: return nil
         }
     }
 }

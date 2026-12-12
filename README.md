@@ -6,7 +6,7 @@ This repository contains the public iOS client.
 
 ## Highlights
 
-- NetEase Cloud Music, QQ Music, and Kugou Music browsing and search
+- NetEase Cloud Music, QQ Music, Kugou Music, and Soda Music (汽水音乐) library browsing
 - Account login (NetEase / QQ Music / Kugou Music / Soda Music), synced playlists, favorites, rankings, artists, albums, and recent plays
 - Playback queue, shuffle, repeat, playback speed, sleep timer, background playback, and lock-screen controls
 - Lyrics with translation, appearance controls, scrolling, and interactive seeking

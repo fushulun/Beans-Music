@@ -274,6 +274,300 @@ final class QishuiMusicAPI {
         return nickname.isEmpty ? "汽水音乐用户" : nickname
     }
 
+    // MARK: - 音乐库：我的歌单 / 歌单歌曲 / 播放地址
+
+    /// 当前账号的汽水歌单。走 PC 接口 POST /luna/pc/me/playlist，必须带登录 Cookie。
+    func userPlaylists() async throws -> [Playlist] {
+        let auth = QishuiMusicAuth.shared
+        guard auth.isLoggedIn else { return [] }
+
+        var comps = URLComponents(string: apiBase + "/luna/pc/me/playlist")
+        comps?.queryItems = pcQuery().map { URLQueryItem(name: $0.0, value: $0.1) }
+        guard let url = comps?.url else { throw QishuiError.message("汽水歌单地址构造失败") }
+
+        var request = URLRequest(url: url)
+        request.httpMethod = "POST"
+        for (key, value) in pcHeaders(cookieHeader: auth.cookieHeader) {
+            request.setValue(value, forHTTPHeaderField: key)
+        }
+        let body: [String: Any] = ["cursor": 0, "count": 100]
+        request.httpBody = try? JSONSerialization.data(withJSONObject: body)
+
+        let (data, response) = try await session.data(for: request)
+        guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode) else {
+            throw QishuiError.message("汽水歌单接口返回异常")
+        }
+        guard let json = try? JSONSerialization.jsonObject(with: data) else { return [] }
+        if let message = Self.apiStatusMessage(json) {
+            throw QishuiError.message(message)
+        }
+        guard let list = Self.playlistArray(from: json) else { return [] }
+        return list.compactMap { Self.playlist(from: $0) }
+    }
+
+    /// 歌单歌曲。PC 接口一次返回整页 media_resources，字段形状为
+    /// `media_resources[].entity.track_wrapper.track`。
+    func playlistSongs(playlistID: Int) async throws -> [Song] {
+        var cursor = 0
+        var songs: [Song] = []
+        var seen = Set<Int>()
+
+        for _ in 0..<20 {
+            var comps = URLComponents(string: apiBase + "/luna/pc/playlist/detail")
+            var items = pcQuery().map { URLQueryItem(name: $0.0, value: $0.1) }
+            items.append(URLQueryItem(name: "playlist_id", value: String(playlistID)))
+            items.append(URLQueryItem(name: "cursor", value: String(cursor)))
+            items.append(URLQueryItem(name: "cnt", value: "200"))
+            comps?.queryItems = items
+            guard let url = comps?.url else { break }
+
+            var request = URLRequest(url: url)
+            request.httpMethod = "GET"
+            for (key, value) in pcHeaders(cookieHeader: QishuiMusicAuth.shared.cookieHeader) {
+                request.setValue(value, forHTTPHeaderField: key)
+            }
+
+            let (data, response) = try await session.data(for: request)
+            guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode) else { break }
+            guard let json = try? JSONSerialization.jsonObject(with: data) else { break }
+            if let message = Self.apiStatusMessage(json) {
+                throw QishuiError.message(message)
+            }
+
+            let resources = Self.deepFind(json, keys: ["media_resources"]) as? [[String: Any]] ?? []
+            if resources.isEmpty { break }
+
+            var newCount = 0
+            for item in resources {
+                guard let track = Self.trackDict(from: item), let song = Self.song(from: track) else { continue }
+                if seen.insert(song.id).inserted {
+                    songs.append(song)
+                    newCount += 1
+                }
+            }
+
+            let next = Self.intValue(Self.deepFind(json, keys: ["next_cursor"]))
+            if newCount == 0 || next <= cursor { break }
+            cursor = next
+        }
+        return songs
+    }
+
+    /// 播放地址：走分享页服务端渲染的 _ROUTER_DATA，免费曲目直接给未加密的 m4a。
+    /// VIP 曲目的音频是加密的（encrypt = true），这里直接判失败，交给上层报错。
+    func trackPlaybackURL(trackID: Int) async throws -> String? {
+        guard let page = try await shareTrackPage(trackID: trackID) else { return nil }
+        guard let audio = page["audioWithLyricsOption"] as? [String: Any] else { return nil }
+        if (audio["encrypt"] as? Bool) == true { return nil }
+        guard let playURL = audio["url"] as? String, !playURL.isEmpty else { return nil }
+        return playURL
+    }
+
+    /// 歌词：分享页里是 KRC 句子（startMs + text），转成标准 LRC 交给 LyricParser。
+    func lyric(trackID: Int) async -> String? {
+        guard let page = try? await shareTrackPage(trackID: trackID) else { return nil }
+        guard let audio = page["audioWithLyricsOption"] as? [String: Any] else { return nil }
+        guard let lyrics = audio["lyrics"] as? [String: Any] else { return nil }
+        let sentences = lyrics["sentences"] as? [[String: Any]] ?? []
+        guard !sentences.isEmpty else { return nil }
+
+        var lines: [String] = []
+        for sentence in sentences {
+            var text = sentence["text"] as? String ?? ""
+            if text.isEmpty, let words = sentence["words"] as? [[String: Any]] {
+                text = words.compactMap { $0["text"] as? String }.joined()
+            }
+            guard !text.isEmpty else { continue }
+            let startSeconds = Self.doubleValue(sentence["startMs"]) / 1000
+            let minutes = Int(startSeconds) / 60
+            let seconds = startSeconds - Double(minutes * 60)
+            lines.append(String(format: "[%02d:%05.2f]%@", minutes, seconds, text))
+        }
+        return lines.isEmpty ? nil : lines.joined(separator: "\n")
+    }
+
+    /// 分享页 track_page 节点（服务端渲染，无需登录、无签名）
+    private func shareTrackPage(trackID: Int) async throws -> [String: Any]? {
+        guard let url = URL(string: "https://music.douyin.com/qishui/share/track?track_id=" + String(trackID)) else {
+            return nil
+        }
+        var request = URLRequest(url: url)
+        request.timeoutInterval = 20
+        request.setValue(Self.mobileUA, forHTTPHeaderField: "User-Agent")
+        request.setValue("text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8", forHTTPHeaderField: "Accept")
+
+        let (data, response) = try await session.data(for: request)
+        guard let http = response as? HTTPURLResponse, http.statusCode == 200 else { return nil }
+        guard let html = String(data: data, encoding: .utf8) else { return nil }
+        guard let json = Self.routerJSON(from: html) else { return nil }
+        guard let loader = json["loaderData"] as? [String: Any],
+              let page = loader["track_page"] as? [String: Any] else { return nil }
+        return page
+    }
+
+    // MARK: - 汽水字段解析
+
+    private static let mobileUA = "Mozilla/5.0 (iPhone; CPU iPhone OS 16_6 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/16.6 Mobile/15E148 Safari/604.1"
+
+    /// 非 0 的 status_code 代表业务错误，把上游中文提示带出来。
+    private static func apiStatusMessage(_ json: Any) -> String? {
+        let code = intValue(deepFind(json, keys: ["status_code"]))
+        guard code != 0 else { return nil }
+        let message = stringValue(deepFind(json, keys: ["status_msg"]))
+        if message.contains("登录") { return "汽水音乐登录已失效，请重新登录" }
+        return message.isEmpty ? "汽水接口返回错误 \(code)" : message
+    }
+
+    private static func playlistArray(from json: Any) -> [[String: Any]]? {
+        let keys = ["playlists", "playlist_list", "collection_list", "mix_items", "items"]
+        if let hit = deepFind(json, keys: keys) as? [[String: Any]] { return hit }
+        return nil
+    }
+
+    private static func playlist(from dict: [String: Any]) -> Playlist? {
+        guard let rawID = int64Value(dict["id"] ?? dict["playlist_id"]), rawID > 0 else { return nil }
+        let title = (dict["title"] as? String) ?? (dict["name"] as? String) ?? ""
+        guard !title.isEmpty else { return nil }
+        let cover = coverURLString(dict["url_cover"] ?? dict["cover"] ?? dict["cover_url"])
+        let count = intValue(dict["count_tracks"] ?? dict["track_count"] ?? dict["count"])
+        return Playlist(
+            id: Int(rawID),
+            name: title,
+            coverURL: cover.flatMap { URL(string: $0) },
+            trackCount: count,
+            source: .qishui
+        )
+    }
+
+    /// 兼容 PC（entity.track_wrapper.track）与 Web（entity.track）两种包装
+    private static func trackDict(from item: [String: Any]) -> [String: Any]? {
+        if let entity = item["entity"] as? [String: Any] {
+            if let wrapper = entity["track_wrapper"] as? [String: Any],
+               let track = wrapper["track"] as? [String: Any] { return track }
+            if let track = entity["track"] as? [String: Any] { return track }
+        }
+        if let wrapper = item["track_wrapper"] as? [String: Any],
+           let track = wrapper["track"] as? [String: Any] { return track }
+        if item["name"] != nil, item["id"] != nil { return item }
+        return nil
+    }
+
+    private static func song(from track: [String: Any]) -> Song? {
+        guard let rawID = int64Value(track["id"]), rawID > 0, rawID <= Int64(Int.max) else { return nil }
+        let name = track["name"] as? String ?? ""
+        guard !name.isEmpty else { return nil }
+        let artists = (track["artists"] as? [[String: Any]])?
+            .compactMap { $0["name"] as? String }
+            .joined(separator: " / ") ?? ""
+        let albumDict = track["album"] as? [String: Any]
+        let album = albumDict?["name"] as? String ?? ""
+        let cover = coverURLString(track["url_cover"])
+            ?? coverURLString(albumDict?["url_cover"])
+        let durationMs = doubleValue(track["duration"])
+        let limited = track["limited_free_info"] as? [String: Any]
+        let fee = (limited?.isEmpty == false) ? 1 : 0
+        return Song(
+            id: Int(rawID),
+            name: name,
+            artists: artists,
+            album: album,
+            coverURL: cover.flatMap { URL(string: $0) },
+            duration: durationMs > 0 ? durationMs / 1000 : 0,
+            source: .qishui,
+            fee: fee
+        )
+    }
+
+    /// 封面结构：{"uri": "...", "urls": ["https://p3-luna.douyinpic.com/img/"]}
+    private static func coverURLString(_ raw: Any?) -> String? {
+        guard let dict = raw as? [String: Any] else {
+            if let text = raw as? String, text.hasPrefix("http") { return text }
+            return nil
+        }
+        if let uri = dict["uri"] as? String, !uri.isEmpty {
+            if uri.hasPrefix("http") { return uri }
+            let prefix = (dict["urls"] as? [String])?.first ?? "https://p3-luna.douyinpic.com/img/"
+            return prefix + uri + "~c5_500x500.jpg"
+        }
+        if let url = dict["url"] as? String, url.hasPrefix("http") { return url }
+        return nil
+    }
+
+    private static func int64Value(_ raw: Any?) -> Int64? {
+        switch raw {
+        case let text as String: return Int64(text)
+        case let number as NSNumber: return number.int64Value
+        default: return nil
+        }
+    }
+
+    private static func doubleValue(_ raw: Any?) -> Double {
+        switch raw {
+        case let number as NSNumber: return number.doubleValue
+        case let text as String: return Double(text) ?? 0
+        default: return 0
+        }
+    }
+
+    /// 从分享页 HTML 里抠出 `_ROUTER_DATA = {...};`，按大括号配对（字符串内的括号不算）。
+    private static func routerJSON(from html: String) -> [String: Any]? {
+        let bytes = Array(html.utf8)
+        let marker = Array("_ROUTER_DATA".utf8)
+        guard bytes.count > marker.count else { return nil }
+
+        var markerIndex = -1
+        var index = 0
+        while index <= bytes.count - marker.count {
+            if bytes[index] == marker[0] {
+                var matched = true
+                for offset in 1..<marker.count where bytes[index + offset] != marker[offset] {
+                    matched = false
+                    break
+                }
+                if matched { markerIndex = index; break }
+            }
+            index += 1
+        }
+        guard markerIndex >= 0 else { return nil }
+
+        var start = markerIndex
+        while start < bytes.count, bytes[start] != 0x7B { start += 1 }
+        guard start < bytes.count else { return nil }
+
+        var depth = 0
+        var inString = false
+        var escaped = false
+        var end = -1
+        var cursor = start
+        while cursor < bytes.count {
+            let byte = bytes[cursor]
+            if inString {
+                if escaped {
+                    escaped = false
+                } else if byte == 0x5C {
+                    escaped = true
+                } else if byte == 0x22 {
+                    inString = false
+                }
+            } else if byte == 0x22 {
+                inString = true
+            } else if byte == 0x7B {
+                depth += 1
+            } else if byte == 0x7D {
+                depth -= 1
+                if depth == 0 {
+                    end = cursor + 1
+                    break
+                }
+            }
+            cursor += 1
+        }
+        guard end > start else { return nil }
+
+        let data = Data(bytes[start..<end])
+        return (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
+    }
+
     // MARK: - Cookie 工具
 
     private static func cookieHeader(from cookies: [String: String]) -> String? {

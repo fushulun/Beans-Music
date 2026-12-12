@@ -57,6 +57,8 @@ struct CommentsSheet: View {
                         kugouCommentList
                     } else if song.source == .qq {
                         qqCommentList
+                    } else if song.source == .qishui {
+                        EmptyStateView(icon: "bubble.left", text: "汽水音乐评论暂未接入")
                     } else if let page {
                         if page.hot.isEmpty && page.comments.isEmpty {
                             EmptyStateView(icon: "bubble.left", text: "暂无评论")
@@ -127,6 +129,10 @@ struct CommentsSheet: View {
         }
         errorMessage = nil
         do {
+            if song.source == .qishui {
+                loading = false
+                return
+            }
             if song.source == .kugou {
                 let mixSongID = song.kugouAlbumAudioId ?? ""
                 let result = try await KugouMusicAPI.shared.comments(

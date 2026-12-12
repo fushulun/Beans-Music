@@ -7,6 +7,7 @@ struct LocalMusicSection: View {
         case netease = "网易云音乐"
         case qq = "QQ音乐"
         case kugou = "酷狗音乐"
+        case qishui = "汽水音乐"
 
         var id: String { rawValue }
     }
@@ -256,6 +257,28 @@ struct LocalMusicSection: View {
         } else if targets.contains(.kugou) {
             details.append(NSLocalizedString("酷狗音乐未登录", comment: ""))
         }
+        if targets.contains(.qishui), QishuiMusicAuth.shared.isLoggedIn {
+            do {
+                let lists = try await QishuiMusicAPI.shared.userPlaylists()
+                BeansLogger.shared.log("三平台同步：汽水歌单 \(lists.map(\.name).joined(separator: "|"))", level: .info)
+                let liked = lists.first { list in
+                    let name = list.name.replacingOccurrences(of: " ", with: "")
+                    return name.contains("喜欢") || name.contains("收藏") || name.contains("红心")
+                }
+                if let liked {
+                    let qishuiSongs = try await QishuiMusicAPI.shared.playlistSongs(playlistID: liked.id)
+                    songs.append(contentsOf: qishuiSongs)
+                    details.append(platformSongCount("汽水音乐", qishuiSongs.count))
+                } else {
+                    details.append(NSLocalizedString("汽水音乐未找到喜欢歌单", comment: ""))
+                }
+            } catch {
+                BeansLogger.shared.log("三平台同步：汽水音乐失败 \(error.localizedDescription)", level: .error)
+                details.append(NSLocalizedString("汽水音乐请求失败", comment: ""))
+            }
+        } else if targets.contains(.qishui) {
+            details.append(NSLocalizedString("汽水音乐未登录", comment: ""))
+        }
         var unique: [Song] = []
         var seen = Set<String>()
         for song in songs where seen.insert(song.identityKey).inserted { unique.append(song) }
@@ -368,6 +391,7 @@ fileprivate struct SyncPlatformPicker: View {
         case .netease: return "music.note"
         case .qq: return "q.circle"
         case .kugou: return "dog"
+        case .qishui: return "drop.fill"
         }
     }
 }

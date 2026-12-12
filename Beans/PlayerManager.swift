@@ -508,6 +508,10 @@ final class PlayerManager: NSObject, ObservableObject {
                         enableUnblock: enableUnblock
                     )
                 }
+            } else if song.source == .qishui {
+                // 汽水：分享页服务端渲染直接给未加密的 m4a；VIP 加密曲目返回 nil
+                urlString = try? await QishuiMusicAPI.shared.trackPlaybackURL(trackID: song.id)
+                BeansLogger.shared.log("汽水解析：\(song.name) URL=\(urlString == nil ? "无" : "有")", level: .debug)
             } else if song.source == .qq, let mid = song.qqMid {
                 // QQ 官方地址失败后只走 QQ 第三方音源，不跨平台匹配同名歌曲。
                 let officialResult = try? await QQMusicAPI.shared.songURLResult(
@@ -1262,6 +1266,9 @@ final class PlayerManager: NSObject, ObservableObject {
                 quality: quality,
                 excludedHosts: excludedHosts
             )
+        case .qishui:
+            // 汽水不做跨平台同名匹配，避免第三方音源播错歌
+            return nil
         }
     }
 
@@ -1430,6 +1437,8 @@ final class PlayerManager: NSObject, ObservableObject {
             return QQMusicAuth.shared.vipBadge != nil
         case .kugou:
             return KugouMusicAuth.shared.vipBadge != nil
+        case .qishui:
+            return QishuiMusicAuth.shared.vipBadge != nil
         case .netease:
             guard let data = defaults.data(forKey: "beans.user"),
                   let user = try? JSONDecoder().decode(NetEaseUser.self, from: data) else {

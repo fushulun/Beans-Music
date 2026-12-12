@@ -2791,6 +2791,8 @@ struct PlayerView: View {
         case .kugou:
             let encoded = song.name.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? song.name
             return URL(string: "https://www.kugou.com/yy/html/search.html#searchType=song&searchKeyWord=\(encoded)")
+        case .qishui:
+            return URL(string: "https://music.douyin.com/qishui/share/track?track_id=\(song.id)")
         }
     }
 
@@ -2926,6 +2928,10 @@ struct PlayerView: View {
             apply(LyricParser.parse(raw))
         } else if song.source == .qq, let mid = song.qqMid {
             if let raw = try? await QQMusicAPI.shared.lyric(songmid: mid) {
+                apply(LyricParser.parse(raw))
+            }
+        } else if song.source == .qishui {
+            if let raw = await QishuiMusicAPI.shared.lyric(trackID: song.id) {
                 apply(LyricParser.parse(raw))
             }
         } else {
