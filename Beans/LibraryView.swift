@@ -87,6 +87,7 @@ struct LibraryView: View {
     @State private var kugouSavedAt = Date.distantPast
     @State private var qishuiPlaylists: [Playlist] = []
     @State private var qishuiLoading = false
+    @State private var qishuiError: String?
     @State private var qishuiSavedAt = Date.distantPast
     @AppStorage("beans.uiStyle") private var uiStyleRaw = BeansUIStyle.liquid.rawValue
     private var libraryProviders: [LibraryProvider] { platformPrefs.enabledLibraryProviders }
@@ -612,6 +613,10 @@ struct LibraryView: View {
                 EmptyStateView(icon: "drop.fill", text: "登录汽水音乐后即可同步云端歌单")
             } else if qishuiLoading {
                 LoadingStateView()
+            } else if let qishuiError {
+                ErrorStateView(message: qishuiError) {
+                    Task { await loadQishuiPlaylists(force: true) }
+                }
             } else if qishuiPlaylists.isEmpty {
                 EmptyStateView(icon: "drop.fill", text: "暂未同步到汽水歌单，下拉刷新试试")
             } else {
@@ -831,6 +836,7 @@ struct LibraryView: View {
         guard qishuiAuth.isLoggedIn else {
             qishuiPlaylists = []
             qishuiLoading = false
+            qishuiError = nil
             return
         }
         let cache = SyncedPlaylistCache.shared
@@ -843,6 +849,7 @@ struct LibraryView: View {
         qishuiLoading = qishuiPlaylists.isEmpty
         do {
             let list = try await QishuiMusicAPI.shared.userPlaylists()
+            qishuiError = nil
             if !list.isEmpty {
                 qishuiPlaylists = list
                 qishuiSavedAt = Date()
@@ -850,7 +857,10 @@ struct LibraryView: View {
             }
         } catch {
             BeansLogger.shared.log("汽水歌单同步失败：\(error.localizedDescription)", level: .error)
-            if qishuiPlaylists.isEmpty { qishuiPlaylists = [] }
+            if qishuiPlaylists.isEmpty {
+                qishuiPlaylists = []
+                qishuiError = error.localizedDescription
+            }
         }
         qishuiLoading = false
     }

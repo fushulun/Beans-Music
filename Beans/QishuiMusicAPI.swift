@@ -281,13 +281,52 @@ final class QishuiMusicAPI {
         let auth = QishuiMusicAuth.shared
         guard auth.isLoggedIn else { return [] }
 
+        var lastError: Error?
+        // 风控（ERR_REQUEST_FORBIDDEN）偶尔只挑某种 Cookie 组合，逐档退让：
+        // 1) 只发 sessionid  2) sessionid + uid_tt  3) 完整 Cookie 串
+        // 每档再分别试「完整 PC 参数」和「只带 aid/iid/version_code」。
+        for (label, cookie) in Self.pcCookieVariants() {
+            for minimal in [false, true] {
+                do {
+                    let list = try await fetchUserPlaylists(cookieHeader: cookie, minimalParams: minimal)
+                    if !list.isEmpty {
+                        BeansLogger.shared.log("汽水歌单命中：cookie=\(label) 精简参数=\(minimal) 数量=\(list.count)", level: .info)
+                        return list
+                    }
+                } catch {
+                    lastError = error
+                    BeansLogger.shared.log("汽水歌单尝试失败：cookie=\(label) 精简参数=\(minimal) 原因=\(error.localizedDescription)", level: .warn)
+                }
+            }
+        }
+
+        // 兜底：我的收藏混合流里也带歌单实体
+        let fallback = await collectionPlaylists()
+        if !fallback.isEmpty {
+            BeansLogger.shared.log("汽水歌单走收藏混合流兜底：\(fallback.count) 个", level: .info)
+            return fallback
+        }
+        if let lastError { throw lastError }
+        return []
+    }
+
+    /// 单次 /luna/pc/me/playlist 请求
+    private func fetchUserPlaylists(cookieHeader: String, minimalParams: Bool) async throws -> [Playlist] {
         var comps = URLComponents(string: apiBase + "/luna/pc/me/playlist")
-        comps?.queryItems = pcQuery().map { URLQueryItem(name: $0.0, value: $0.1) }
+        if minimalParams {
+            comps?.queryItems = [
+                URLQueryItem(name: "aid", value: aid),
+                URLQueryItem(name: "iid", value: iid),
+                URLQueryItem(name: "version_code", value: "30020100"),
+            ]
+        } else {
+            comps?.queryItems = pcQuery().map { URLQueryItem(name: $0.0, value: $0.1) }
+        }
         guard let url = comps?.url else { throw QishuiError.message("汽水歌单地址构造失败") }
 
         var request = URLRequest(url: url)
         request.httpMethod = "GET"
-        var headers = pcHeaders(cookieHeader: auth.cookieHeader)
+        var headers = pcHeaders(cookieHeader: cookieHeader)
         headers["X-Helios"] = Self.xHelios
         headers["X-Medusa"] = Self.xMedusa
         for (key, value) in headers {
@@ -296,52 +335,66 @@ final class QishuiMusicAPI {
 
         let (data, response) = try await session.data(for: request)
         guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode) else {
-            throw QishuiError.message("汽水歌单接口返回异常")
+            throw QishuiError.message("汽水歌单接口 HTTP 异常")
         }
-        guard !data.isEmpty else {
-            BeansLogger.shared.log("汽水歌单响应为空：接口可能需要签名头，或 Cookie 已失效", level: .warn)
-            return []
-        }
+        guard !data.isEmpty else { throw QishuiError.message("汽水歌单接口返回空体") }
         guard let json = try? JSONSerialization.jsonObject(with: data) else { return [] }
         if let message = Self.apiStatusMessage(json) {
-            BeansLogger.shared.log("汽水歌单接口报错：\(message)", level: .error)
             throw QishuiError.message(message)
         }
 
         let raw = Self.playlistArray(from: json) ?? []
         let topKeys = (json as? [String: Any])?.keys.sorted().joined(separator: ",") ?? "-"
         let total = Self.intValue(Self.deepFind(json, keys: ["total_num", "total"]))
-        BeansLogger.shared.log("汽水歌单解析：playlists=\(raw.count) total=\(total) 顶层 keys=\(topKeys)", level: .info)
-        let playlists = raw.compactMap { Self.playlist(from: $0) }
-        if !playlists.isEmpty { return playlists }
+        BeansLogger.shared.log("汽水歌单响应：playlists=\(raw.count) total=\(total) keys=\(topKeys)", level: .debug)
+        return raw.compactMap { Self.playlist(from: $0) }
+    }
 
-        // 兜底：我的收藏混合流里也带歌单实体，me/playlist 返回空时再捞一次
-        let fallback = await collectionPlaylists()
-        if !fallback.isEmpty {
-            BeansLogger.shared.log("汽水歌单走收藏混合流兜底：\(fallback.count) 个", level: .info)
+    /// Cookie 组合阶梯：先最小化，再逐步加回
+    private static func pcCookieVariants() -> [(String, String)] {
+        let auth = QishuiMusicAuth.shared
+        var variants: [(String, String)] = []
+        let session = auth.cookies["sessionid"] ?? auth.cookies["sessionid_ss"] ?? auth.cookies["sid_tt"] ?? ""
+        if !session.isEmpty {
+            variants.append(("sessionid", "sessionid=" + session))
+            if let uid = auth.cookies["uid_tt"] ?? auth.cookies["uid_tt_ss"], !uid.isEmpty {
+                variants.append(("sessionid+uid", "sessionid=\(session); uid_tt=\(uid)"))
+            }
         }
-        return fallback
+        let full = auth.cookieHeader
+        if !full.isEmpty, !variants.contains(where: { $0.1 == full }) {
+            variants.append(("full", full))
+        }
+        return variants
     }
 
     /// /luna/pc/me/collection/mixed 里的歌单实体
     private func collectionPlaylists() async -> [Playlist] {
+        for (label, cookie) in Self.pcCookieVariants() {
+            if let list = try? await fetchCollectionPlaylists(cookieHeader: cookie), !list.isEmpty {
+                BeansLogger.shared.log("汽水收藏混合流命中：cookie=\(label) 数量=\(list.count)", level: .info)
+                return list
+            }
+        }
+        return []
+    }
+
+    private func fetchCollectionPlaylists(cookieHeader: String) async throws -> [Playlist] {
         var comps = URLComponents(string: apiBase + "/luna/pc/me/collection/mixed")
         comps?.queryItems = pcQuery().map { URLQueryItem(name: $0.0, value: $0.1) }
         guard let url = comps?.url else { return [] }
 
         var request = URLRequest(url: url)
         request.httpMethod = "GET"
-        var headers = pcHeaders(cookieHeader: QishuiMusicAuth.shared.cookieHeader)
+        var headers = pcHeaders(cookieHeader: cookieHeader)
         headers["X-Helios"] = Self.xHelios
         headers["X-Medusa"] = Self.xMedusa
         for (key, value) in headers {
             request.setValue(value, forHTTPHeaderField: key)
         }
 
-        guard let (data, response) = try? await session.data(for: request),
-              let http = response as? HTTPURLResponse,
-              (200..<300).contains(http.statusCode),
-              !data.isEmpty,
+        let (data, response) = try await session.data(for: request)
+        guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode), !data.isEmpty,
               let json = try? JSONSerialization.jsonObject(with: data) else { return [] }
         if Self.apiStatusMessage(json) != nil { return [] }
 
@@ -364,27 +417,40 @@ final class QishuiMusicAPI {
         var songs: [Song] = []
         var seen = Set<Int>()
 
-        for _ in 0..<20 {
+        func loadPage(_ cookieHeader: String, cursor: Int) async throws -> Any? {
             var comps = URLComponents(string: apiBase + "/luna/pc/playlist/detail")
             var items = pcQuery().map { URLQueryItem(name: $0.0, value: $0.1) }
             items.append(URLQueryItem(name: "playlist_id", value: String(playlistID)))
             items.append(URLQueryItem(name: "cursor", value: String(cursor)))
             items.append(URLQueryItem(name: "cnt", value: "200"))
             comps?.queryItems = items
-            guard let url = comps?.url else { break }
+            guard let url = comps?.url else { return nil }
 
             var request = URLRequest(url: url)
             request.httpMethod = "GET"
-            for (key, value) in pcHeaders(cookieHeader: QishuiMusicAuth.shared.cookieHeader) {
+            for (key, value) in pcHeaders(cookieHeader: cookieHeader) {
                 request.setValue(value, forHTTPHeaderField: key)
             }
-
             let (data, response) = try await session.data(for: request)
-            guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode) else { break }
-            guard let json = try? JSONSerialization.jsonObject(with: data) else { break }
+            guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode), !data.isEmpty else {
+                return nil
+            }
+            guard let json = try? JSONSerialization.jsonObject(with: data) else { return nil }
             if let message = Self.apiStatusMessage(json) {
                 throw QishuiError.message(message)
             }
+            return json
+        }
+
+        for _ in 0..<20 {
+            var pageJSON: Any?
+            do {
+                pageJSON = try await loadPage(QishuiMusicAuth.shared.cookieHeader, cursor: cursor)
+            } catch {
+                BeansLogger.shared.log("汽水歌单详情带 Cookie 失败，改匿名重试：\(error.localizedDescription)", level: .warn)
+                pageJSON = try await loadPage("", cursor: cursor)
+            }
+            guard let json = pageJSON else { break }
 
             let resources = Self.deepFind(json, keys: ["media_resources"]) as? [[String: Any]] ?? []
             if resources.isEmpty { break }
@@ -576,6 +642,7 @@ final class QishuiMusicAPI {
         guard code != 0 else { return nil }
         let message = stringValue(deepFind(json, keys: ["status_msg"]))
         if message.contains("登录") { return "汽水音乐登录已失效，请重新登录" }
+        if message.uppercased().contains("FORBIDDEN") { return "汽水接口风控拦截（ERR_REQUEST_FORBIDDEN）" }
         return message.isEmpty ? "汽水接口返回错误 \(code)" : message
     }
 

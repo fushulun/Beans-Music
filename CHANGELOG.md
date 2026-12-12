@@ -1,5 +1,14 @@
 # Beans Music 更新日志
 
+## 1.6.10
+
+### 修复与调整
+
+- 汽水歌单同步增加 Cookie 组合阶梯：`sessionid` → `sessionid+uid_tt` → 完整 Cookie，每档再试「完整参数 / 仅 aid+iid+version_code」，缓解 `ERR_REQUEST_FORBIDDEN`。
+- 歌单详情带 Cookie 被风控时自动改匿名请求重试（公开歌单接口本来免登录）。
+- 音乐库汽水区块空态改为显示具体错误并可点击重试，不再静默显示 0 个。
+- 风控错误文案中文化：`ERR_REQUEST_FORBIDDEN` → 「汽水接口风控拦截」。
+
 ## 1.6.9
 
 ### 修复与调整
